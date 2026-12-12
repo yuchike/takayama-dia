@@ -179,6 +179,15 @@ table.sc-tbl { width: 100%; border-collapse: collapse; table-layout: fixed; font
 .tl.pass .tss { border-bottom-color: #bbb; }
 .srow.pass .sn { font-weight: 400; }
 .srow.now td { background: #fff6b0; }
+.sc-memo { border: 1.5px solid #000; border-top: 0; padding: 6px 8px 8px; font-size: .85rem; color: #000; }
+.sc-memo .memo-h { font-weight: 700; font-size: .75rem; border-bottom: 1px solid #000; margin-bottom: 4px; }
+.sc-memo .memo-row { padding: 4px 0; border-bottom: 1px dashed #999; }
+.sc-memo .memo-row:last-child { border-bottom: 0; }
+.sc-memo .memo-row.done { opacity: .5; }
+.sc-memo .memo-t { font-weight: 700; }
+.sc-memo .memo-s { color: #333; }
+.sc-memo .memo-est { color: #0b5a2a; font-size: 1rem; }
+.sc-memo .memo-d.late { color: #c62828; font-weight: 700; }
 .sc-tbl .ft td { height: 2.6em; text-align: right; font-weight: 700; font-size: 1rem; color: #0b5a2a; }
 
 /* 印刷: 画面の部品は消して、カードだけ */

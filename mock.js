@@ -35,7 +35,8 @@
     trains.forEach(function (t) { if (t.no === no) t.stops.forEach(function (s) { if (s[0] === station) s[3] = text; }); });
   }
   noteStop("101", "西京堂", "交代");
-  noteStop("101", "高山", "待避");
+  noteStop("101", "高山", "退避 105");
+  noteStop("101", "山丘", "交換 102");
   noteStop("101", "北桜ヶ丘", "京急");
   noteStop("101", "桜ヶ丘", "回送へ折り返し");
   noteStop("102", "高山", "待避");
@@ -133,7 +134,15 @@
       dias.forEach(function (dd) { dd.unyo.forEach(function (u) { if (u.staffKey === parts[1]) found = { dia: dd, unyo: u }; }); });
       if (!found) return json(404, { ok: false, message: "見つかりません" });
       var byId = {}; found.dia.trains.forEach(function (t) { byId[t.id] = t; });
-      return json(200, { ok: true, dia: { name: found.dia.name, date: found.dia.date }, unyo: { name: found.unyo.name, crew: found.unyo.crew }, trains: found.unyo.trainIds.map(function (i) { return clone(byId[i]); }).filter(Boolean) });
+      var mine = found.unyo.trainIds.map(function (i) { return byId[i]; }).filter(Boolean);
+      var refs = {};
+      mine.forEach(function (t) { t.stops.forEach(function (s) { var re = /(交換|退避)\s*([^\s・、,]+)/g, mm; while ((mm = re.exec(s[3] || ""))) refs[mm[2]] = 1; }); });
+      if (parts[2] === "live") {
+        var nos = {}; mine.forEach(function (t) { nos[t.no] = 1; }); Object.keys(refs).forEach(function (n) { nos[n] = 1; });
+        return json(200, { ok: true, now: Date.now(), active: true, game: true, trains: liveTrains().filter(function (p) { return nos[p.no]; }) });
+      }
+      var others = found.dia.trains.filter(function (t) { return refs[t.no] && mine.indexOf(t) < 0; });
+      return json(200, { ok: true, dia: { name: found.dia.name, date: found.dia.date }, unyo: { name: found.unyo.name, crew: found.unyo.crew }, trains: clone(mine), others: clone(others) });
     }
     return json(404, { ok: false, message: "mock: 未対応 " + path });
   };

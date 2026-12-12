@@ -36,9 +36,73 @@
     if (!key || !/^[A-Za-z0-9_-]{10,64}$/.test(key)) { msg("スタフのリンクが正しくありません。"); return; }
     fetch((window.DIA_API || "") + "/api/dia/staff/" + key).then(function (r) { return r.json(); }).then(function (j) {
       if (!j.ok) { msg(j.message || "スタフが見つかりません。リンクを確かめてください。"); return; }
-      data = j; render();
-      setInterval(render, 60000);
+      data = j; staffKey = key; render();
+      pollLive();
+      setInterval(pollLive, 10000);
     }).catch(function () { msg("読み込めませんでした。通信を確かめて、もう一度開いてください。"); });
+  }
+
+  // 自分と、退避・交換の相手の列車の今の遅れ (10秒ごと)
+  var staffKey = null, live = {}, liveOk = false;
+  function pollLive() {
+    fetch((window.DIA_API || "") + "/api/dia/staff/" + staffKey + "/live").then(function (r) { return r.json(); }).then(function (j) {
+      live = {}; liveOk = !!(j && j.ok && j.active);
+      if (j && j.ok) (j.trains || []).forEach(function (p) { live[p.no] = p; });
+      render();
+    }).catch(function () { liveOk = false; render(); });
+  }
+
+  function fmt(sec) {
+    sec = Math.round(sec);
+    var hh = Math.floor(sec / 3600) % 24, mm = Math.floor((sec % 3600) / 60), ss = sec % 60;
+    return hh + ":" + pad2(mm) + ":" + pad2(ss);
+  }
+  function delayText(d) {
+    if (Math.abs(d) < 30) return "定時";
+    var m = Math.round(Math.abs(d) / 60);
+    return (d > 0 ? "+" : "-") + (m || 1) + "分";
+  }
+  // 駅の備考から「退避 105」「交換 102」を拾って、相手がその駅に来るおおよその時刻を出す
+  function waitEvents(t, nowSec) {
+    var out = [];
+    var others = ((data && data.others) || []).concat((data && data.trains) || []);
+    (t.stops || []).forEach(function (s) {
+      var re = /(交換|退避)\s*([^\s・、,]+)/g, mm;
+      while ((mm = re.exec(s[3] || ""))) {
+        var kind = mm[1], no = mm[2].replace(/列車$/, "");
+        var o = others.filter(function (x) { return x.no === no; })[0];
+        var os = o && o.stops.filter(function (x) { return x[0] === s[0]; })[0];
+        var pass = os && os[1] === "レ";
+        var sched = os ? C.parseTime(pass ? os[2] : (os[1] || os[2])) : null;
+        var lp = live[no];
+        var est = sched != null && lp && typeof lp.delaySec === "number" ? sched + lp.delaySec : null;
+        var myDep = C.parseTime(s[2]);
+        out.push({ station: s[0], kind: kind, no: no, type: o ? o.type : "", verb: pass ? "通過" : "到着", sched: sched, est: est, live: lp, myDep: myDep,
+          done: (est != null ? est : sched) != null && (est != null ? est : sched) < nowSec - 30 });
+      }
+    });
+    return out;
+  }
+  function memoBox(t, nowSec) {
+    var ev = waitEvents(t, nowSec);
+    if (!ev.length) return null;
+    return h("div", { class: "sc-memo" },
+      h("div", { class: "memo-h", text: "備考" }),
+      ev.map(function (e) {
+        var head = e.station + " で" + e.kind + " — " + e.no + "列車" + (e.type ? "(" + e.type + ")" : "") + " " + e.verb;
+        var line2;
+        if (e.sched == null) line2 = h("span", { class: "memo-s", text: "相手の時刻が見つかりません" });
+        else if (e.done) line2 = h("span", { class: "memo-s", text: "予定 " + fmt(e.sched) + " ・ " + e.verb + "済み" });
+        else if (e.est != null) line2 = [
+          h("span", { class: "memo-s", text: "予定 " + fmt(e.sched) + " → " }),
+          h("b", { class: "memo-est", text: "いまの見込み " + fmt(e.est) + "ごろ" }),
+          h("span", { class: "memo-d" + (e.live.delaySec >= 30 ? " late" : ""), text: " (" + delayText(e.live.delaySec) + ")" })];
+        else line2 = [h("span", { class: "memo-s", text: "予定 " + fmt(e.sched) + "ごろ" }), h("span", { class: "memo-d", text: liveOk ? " (位置情報なし)" : "" })];
+        return h("div", { class: "memo-row" + (e.done ? " done" : "") },
+          h("div", { class: "memo-t", text: head }),
+          h("div", null, line2),
+          e.myDep != null ? h("div", { class: "memo-s", text: "そのあと自分は " + fmt(e.myDep) + " 発車 (相手が" + e.verb + "してから)" }) : null);
+      }));
   }
 
   // 各行の代表時刻 (秒)
@@ -60,6 +124,9 @@
   function noteCell(text) {
     if (!text) return h("td", { class: "cn" });
     var t = String(text);
+    // 「退避 105」「交換 102」はハンコに種類だけ (相手と時刻は下の備考欄)
+    var w = /^(退避|交換)\s*[^\s・、,]+$/.exec(t);
+    if (w) t = w[1];
     return h("td", { class: "cn" }, t.length <= 3 ? h("span", { class: "stamp", text: t }) : h("span", { class: "note-long", text: t }));
   }
   function trainCard(t, ti, unyoName, nowRowRef, nowSec) {
@@ -98,7 +165,8 @@
           h("td", { class: "hd-no" }, h("span", { class: "dai", text: "第" }), h("span", { class: "tno", text: t.no }), h("span", { class: "dai", text: "列車" }))),
         h("tr", { class: "orig" }, h("td", { class: "cs" }, h("span", { class: "osn", text: first })), h("td", { class: "cn" }), h("td", { class: "ct" })),
         rows,
-        h("tr", { class: "ft" }, h("td", { colspan: "3", text: t.note || "" }))));
+        h("tr", { class: "ft" }, h("td", { colspan: "3", text: t.note || "" }))),
+      memoBox(t, nowSec));
   }
 
   function render() {
