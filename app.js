@@ -67,7 +67,7 @@
     dia: null, baseUpdatedAt: null, dirty: false,
     editId: null, shiftAfter: true, conflictMsg: null,
     graph: { line: "T", pph: null, sel: null },
-    sendResults: null, needLogin: false, mock: false
+    sendResults: null, needLogin: false, mock: false, fix: null
   };
   var view, tabsEl, saveBar;
   var liveTimer = null;
@@ -155,7 +155,7 @@
     }
     f();
   }
-  function markDirty() { state.dirty = true; renderTabs(); }
+  function markDirty() { state.dirty = true; state.fix = null; renderTabs(); }
   function conflictBanner() {
     return h("div", { class: "notice bad" },
       h("div", { text: state.conflictMsg.message }),
@@ -182,7 +182,7 @@
     api("dias/" + encodeURIComponent(id)).then(function (r) {
       if (!r.ok) { toast(r.message || "開けませんでした"); return; }
       state.dia = r.dia; state.baseUpdatedAt = r.dia.updatedAt; state.dirty = false;
-      state.editId = null; state.conflictMsg = null; state.graph.sel = null; state.sendResults = null;
+      state.editId = null; state.conflictMsg = null; state.graph.sel = null; state.sendResults = null; state.fix = null; if (auto) auto.result = null;
       setTab(then || "trains");
     });
   }
@@ -266,8 +266,11 @@
     view.appendChild(h("div", { class: "panel" }, h("h2", { text: "列車 (" + state.dia.name + " / " + state.dia.date + ")" }),
       h("div", { class: "row" },
         h("button", { class: "primary", type: "button", text: "列車を追加", onclick: function () { form.open = !(form.open && !form.batch); form.batch = false; rerender(); } }),
-        h("button", { type: "button", text: "まとめて追加", onclick: function () { form.open = !(form.open && form.batch); form.batch = true; rerender(); } })),
+        h("button", { type: "button", text: "まとめて追加", onclick: function () { form.open = !(form.open && form.batch); form.batch = true; rerender(); } }),
+        h("button", { type: "button", text: "自動で作る", onclick: function () { if (!auto) auto = newAuto(); auto.open = !auto.open; rerender(); } })),
       form.open ? buildForm() : null));
+    if (auto && auto.open) view.appendChild(autoPanel());
+    view.appendChild(fixPanel());
     LINES.lines.forEach(function (line) {
       var trs = trainsOfLine(line.id);
       if (!trs.length) return;
@@ -345,11 +348,13 @@
   }
   // 読み取り用の時刻表
   function stopsTable(t, compact) {
+    var hasNote = t.stops.some(function (s) { return s[3]; });
     return h("div", { class: "table-wrap" }, h("table", { class: "t" },
-      h("tr", null, ["駅", "着", "発"].map(function (x) { return h("th", { text: x }); })),
+      h("tr", null, (hasNote ? ["駅", "着", "発", "備考"] : ["駅", "着", "発"]).map(function (x) { return h("th", { text: x }); })),
       t.stops.map(function (s) {
         var pass = s[1] === "レ";
-        return h("tr", { class: pass ? "pass" : "" }, h("td", { text: s[0] }), h("td", { text: s[1] }), h("td", { text: s[2] }));
+        return h("tr", { class: pass ? "pass" : "" }, h("td", { text: s[0] }), h("td", { class: "num", text: s[1] }), h("td", { class: "num", text: s[2] }),
+          hasNote ? h("td", { text: s[3] || "" }) : null);
       })));
     void compact;
   }
@@ -385,10 +390,16 @@
           t.stops = C.setDwell(t.stops, i, v); markDirty(); rerender();
         } }), " 秒");
       }
-      return h("tr", { class: pass ? "pass" : "" }, h("td", { text: s[0] }), arrCell, depCell, dwellCell);
+      var noteCell = h("td", null, h("input", { type: "text", class: "notein", maxlength: 30, size: 10, value: s[3] || "", placeholder: "京急・交代・待避など", onchange: function (e) {
+        var v = e.target.value.trim().slice(0, 30);
+        e.target.value = v;
+        if (v) s[3] = v; else if (s.length > 3) s.length = 3;
+        markDirty();
+      } }));
+      return h("tr", { class: pass ? "pass" : "" }, h("td", { text: s[0] }), arrCell, depCell, dwellCell, noteCell);
     });
     panel.appendChild(h("div", { class: "table-wrap" }, h("table", { class: "t" },
-      h("tr", null, ["駅", "着", "発 / 通過", "停車時間"].map(function (x) { return h("th", { text: x }); })), rows)));
+      h("tr", null, ["駅", "着", "発 / 通過", "停車時間", "備考"].map(function (x) { return h("th", { text: x }); })), rows)));
     panel.appendChild(h("p", { class: "muted", text: dirLabel(line, t.dir) + "。着や発を直すと、上のチェックしだいで後ろの駅もずれます。停車時間を変えると、その駅の発と後ろがずれます。" }));
     panel.appendChild(h("div", { class: "row" },
       h("button", { type: "button", text: "ダイヤグラムで見る", onclick: function () { state.graph.line = t.line; state.graph.sel = t.id; setTab("graph"); } }),
@@ -401,6 +412,110 @@
       } })));
     setTimeout(function () { panel.scrollIntoView({ block: "nearest" }); }, 0);
     return panel;
+  }
+
+  // ---------- 自動で作る / 交換・退避を自動で入れる ----------
+  var auto = null;
+  function newAuto() {
+    var shares = {}, pats = {};
+    LINES.lines.forEach(function (l) {
+      shares[l.id] = ""; pats[l.id] = {};
+      Object.keys(l.types).forEach(function (t) { pats[l.id][t] = t === "普通" || (l.id === "T" && t === "急行"); });
+    });
+    return { open: false, start: "21:00:00", end: "22:30:00", people: 6, shares: shares, pats: pats, mode: "replace", result: null };
+  }
+  function autoPanel() {
+    var a = auto, resBox = h("div");
+    var box = h("div", { class: "panel" }, h("h2", { text: "自動で作る" }),
+      h("p", { class: "muted", text: "運行の時間と人数から、列車と運用を作ります。ぶつかる所には交換・退避を入れます。" }),
+      h("label", { class: "f" }, "開始", h("input", { class: "time", type: "text", value: a.start, oninput: function (e) { a.start = e.target.value; } })),
+      h("label", { class: "f" }, "終了", h("input", { class: "time", type: "text", value: a.end, oninput: function (e) { a.end = e.target.value; } })),
+      h("label", { class: "f" }, "人数", h("input", { type: "number", min: 1, max: 60, value: a.people, style: "width:5em", oninput: function (e) { a.people = +e.target.value; } })));
+    LINES.lines.forEach(function (l) {
+      var row = h("div", { class: "row", style: "margin-bottom:8px" }, h("b", { text: l.name }),
+        h("label", null, "運用の数(空なら自動) ", h("input", { type: "number", min: 1, max: 60, value: a.shares[l.id], style: "width:5em", oninput: function (e) { a.shares[l.id] = e.target.value; } })),
+        h("span", { class: "muted", text: "種別:" }));
+      Object.keys(l.types).forEach(function (t) {
+        row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.pats[l.id][t], onchange: function (e) { a.pats[l.id][t] = e.target.checked; } }), " " + t));
+      });
+      box.appendChild(row);
+    });
+    box.appendChild(h("div", { class: "row" },
+      h("button", { class: "primary", type: "button", text: "プレビューを作る", onclick: function () {
+        var lines = [], i, any = false;
+        for (i = 0; i < LINES.lines.length; i++) {
+          var l = LINES.lines[i], pat = Object.keys(l.types).filter(function (t) { return a.pats[l.id][t]; });
+          if (!pat.length) { toast(l.name + " は種別を1つ以上選んでください"); return; }
+          var sh = Math.floor(+a.shares[l.id]) || 0;
+          lines.push({ id: l.id, share: sh > 0 ? sh : undefined, pattern: pat });
+        }
+        if (C.parseTime(a.start) == null || C.parseTime(a.end) == null || C.parseTime(a.end) <= C.parseTime(a.start)) { toast("開始・終了は 21:00:00 の形で、終了を後にしてください"); return; }
+        if (!(a.people >= 1)) { toast("人数を入れてください"); return; }
+        var numbering = {};
+        lines.forEach(function (l, k) { var b = ({ T: 101, A: 201, K: 301 })[l.id] || (k + 1) * 100 + 1; numbering[l.id] = { down: b, up: b + 1, step: 2 }; });
+        try { a.result = C.autoGenerate({ date: state.dia.date, start: a.start, end: a.end, people: Math.floor(a.people), lines: lines, numbering: numbering }); }
+        catch (e) { a.result = null; toast("作れませんでした"); }
+        rerender();
+      } }),
+      h("button", { type: "button", text: "閉じる", onclick: function () { a.open = false; rerender(); } })));
+    if (a.result) {
+      var s = a.result.summary;
+      box.appendChild(h("h3", { text: "プレビュー" }));
+      box.appendChild(h("div", { class: "table-wrap" }, h("table", { class: "t" },
+        h("tr", null, ["路線", "運用", "列車", "間隔(分)", "交換", "退避"].map(function (x) { return h("th", { text: x }); })),
+        s.lines.map(function (x) {
+          return h("tr", null, h("td", { text: x.name }), h("td", { text: x.unyo + "" }), h("td", { text: x.trains + "本" }), h("td", { text: x.intervalMin + "" }), h("td", { text: x.exchange + "回" }), h("td", { text: x.evade + "回" }));
+        }),
+        h("tr", null, h("td", { text: "合計" }), h("td", { text: s.total.unyo + "" }), h("td", { text: s.total.trains + "本" }), h("td", { text: "" }), h("td", { text: s.total.exchange + "回" }), h("td", { text: s.total.evade + "回" })))));
+      if (a.result.unresolved.length) box.appendChild(h("div", { class: "notice warn" }, h("b", { text: "直しきれなかった所があります" }),
+        h("ul", null, a.result.unresolved.slice(0, 8).map(function (u) { return h("li", { text: u.message }); }))));
+      box.appendChild(h("div", { class: "row", style: "margin-bottom:8px" },
+        h("label", null, h("input", { type: "radio", name: "automode", checked: a.mode === "replace", onchange: function () { a.mode = "replace"; } }), " 今の列車と運用を置き換える"),
+        h("label", null, h("input", { type: "radio", name: "automode", checked: a.mode === "append", onchange: function () { a.mode = "append"; } }), " 今のダイヤに足す")));
+      box.appendChild(h("button", { class: "primary", type: "button", text: "このダイヤに入れる", onclick: insertAuto }));
+    }
+    box.appendChild(resBox);
+    return box;
+  }
+  function insertAuto() {
+    var a = auto, dia = state.dia;
+    if (!a || !a.result) return;
+    var gen = JSON.parse(JSON.stringify(a.result.dia));
+    if (a.mode === "replace") {
+      if (!confirm("今の列車 " + dia.trains.length + "本 と運用 " + dia.unyo.length + "個 をすべて消して置き換えます。担当者の設定も消えます。いいですか?")) return;
+      dia.trains = gen.trains; dia.unyo = gen.unyo;
+    } else {
+      var nos = {}, names = {};
+      dia.trains.forEach(function (t) { nos[t.no] = true; });
+      dia.unyo.forEach(function (u) { names[u.name] = true; });
+      if (gen.trains.some(function (t) { return nos[t.no]; })) { toast("列車番号が今のダイヤと重なります。置き換えにするか、番号を変えてください"); return; }
+      gen.unyo.forEach(function (u) { while (names[u.name]) u.name += "'"; names[u.name] = true; });
+      dia.trains = dia.trains.concat(gen.trains); dia.unyo = dia.unyo.concat(gen.unyo);
+    }
+    state.editId = null; a.result = null; a.open = false;
+    markDirty(); toast("ダイヤに入れました。保存すると反映されます"); rerender();
+  }
+  function fixPanel() {
+    var f = state.fix, box = h("div", { class: "panel" }, h("h3", { text: "交換・退避を自動で入れる" }));
+    box.appendChild(h("div", { class: "row" }, h("button", { type: "button", text: "調べる", onclick: function () {
+      var r = C.resolveConflicts(state.dia);
+      state.fix = { res: r }; rerender();
+    } }), h("span", { class: "muted", text: "単線でぶつかる所に、交換や退避の待ち時間を入れます。" })));
+    if (f) {
+      var r = f.res;
+      if (!r.changes.length && !r.unresolved.length) box.appendChild(h("p", { class: "ok", text: "直す所はありません。" }));
+      if (r.changes.length) box.appendChild(h("ul", null, r.changes.map(function (c) {
+        return h("li", { text: c.trainNo + "列車: " + c.station + " で " + C.formatDuration(c.addSec) + " 待つ (" + c.reason + ")" });
+      })));
+      if (r.unresolved.length) box.appendChild(h("div", { class: "notice warn" }, h("b", { text: "直しきれない所" }),
+        h("ul", null, r.unresolved.slice(0, 10).map(function (u) { return h("li", { text: u.message }); }))));
+      box.appendChild(h("div", { class: "row" },
+        h("button", { class: "primary", type: "button", text: "反映", disabled: !r.changes.length, onclick: function () {
+          state.dia = r.dia; markDirty(); toast("反映しました。保存すると確定します"); rerender();
+        } }),
+        h("button", { type: "button", text: "やめる", onclick: function () { state.fix = null; rerender(); } })));
+    }
+    return box;
   }
 
   // ---------- 3. ダイヤグラム ----------
@@ -417,7 +532,9 @@
         h("button", { type: "button", text: "拡大 +", onclick: function () { zoom(1.25); } }),
         h("button", { type: "button", text: "縮小 −", onclick: function () { zoom(0.8); } }),
         h("span", { class: "muted", text: "Ctrl を押しながらマウスのホイールでも拡大縮小できます。" })),
+      h("p", { class: "muted", text: "太い横線 = 交換(交)・退避(退)で止まっている所。" }),
       h("p", { class: "muted" }, "薄い灰色 = 単線の駅間。 ", h("span", { class: "bad", text: "赤 = 単線で反対向きの列車が同時に入る(ぶつかる)" }), "。 ", h("span", { class: "warn", text: "黄 = 同じ向きで1分未満に続く" }))));
+    view.appendChild(fixPanel());
     view.appendChild(wrap);
     var conf = C.detectConflicts(trains, line.id);
     view.appendChild(info);
@@ -485,6 +602,15 @@
       g2.appendChild(hit);
       var mid = p[Math.floor((p.length - 1) / 2)], nxt = p[Math.floor((p.length - 1) / 2) + 1];
       g2.appendChild(sv("text", { x: xOf((mid.dep + nxt.arr) / 2) + 2, y: (yOf(cum[mid.idx]) + yOf(cum[nxt.idx])) / 2 - 3, "font-size": 10, text: tr.no, style: "font-size:10px;fill:" + col }));
+      tr.stops.forEach(function (s) {
+        var mkc = C.waitMark(s), ix = line.st.indexOf(s[0]);
+        if (!mkc || ix < 0) return;
+        var dp = C.parseTime(s[2]), ar = (s[1] === "レ" || s[1] === "") ? dp : C.parseTime(s[1]);
+        if (dp == null || ar == null || dp <= ar) return;
+        var wy = yOf(cum[ix]);
+        g2.appendChild(sv("line", { x1: xOf(ar), x2: xOf(dp), y1: wy, y2: wy, stroke: col, "stroke-width": 6, "stroke-linecap": "butt" }));
+        g2.appendChild(sv("text", { x: xOf(ar) + 1, y: wy - 5, style: "font-size:10px;font-weight:bold;fill:" + col, text: mkc }));
+      });
       svg.appendChild(g2);
     });
     wrap.appendChild(svg);
@@ -631,10 +757,14 @@
   }
 
   // ---------- 5. 運輸司令 ----------
-  var live = { dia: null, diaId: null, conflicts: {}, data: null, offset: 0 };
+  var live = { dia: null, diaId: null, conflicts: {}, data: null, offset: 0, autoApply: false, resend: false, lastPlan: 0, plan: null, log: [], applying: false, planning: false, planBox: null };
   function renderLive() {
     var top = h("div"), strips = h("div"), list = h("div", { class: "panel" });
     view.appendChild(h("div", { class: "panel" }, h("h2", { text: "運輸司令" }), top));
+    var planBox = h("div", { class: "panel" });
+    live.planBox = planBox; live.lastPlan = 0; live.plan = null;
+    view.appendChild(planBox);
+    drawPlan();
     var cmd = h("div", { class: "cmd wide" }, h("div", null, strips), list);
     view.appendChild(cmd);
     var busy = false;
@@ -651,14 +781,114 @@
           api("dias/" + encodeURIComponent(r.active.id)).then(function (d) {
             if (d.ok) { live.dia = d.dia; live.conflicts = {}; LINES.lines.forEach(function (l) { live.conflicts[l.id] = C.detectConflicts(d.dia.trains, l.id); }); }
             drawLive(top, strips, list);
+            maybePlan();
           });
         } else if (!r.active) { live.diaId = null; live.dia = null; }
         drawLive(top, strips, list);
+        maybePlan();
       }).catch(function () { busy = false; clear(top); top.appendChild(h("p", { class: "bad", text: "通信できませんでした。もう一度試しています…" })); });
     }
     tick();
     liveTimer = setInterval(tick, 3000);
   }
+  // ---- 運転整理 ----
+  function setLiveDia(d) {
+    live.dia = d; live.conflicts = {};
+    LINES.lines.forEach(function (l) { live.conflicts[l.id] = C.detectConflicts(d.trains, l.id); });
+  }
+  function liveNowSec() { return C.secondsOfDia(live.dia.date, Date.now() + live.offset); }
+  function planLog(msg) {
+    live.log.unshift((live.dia ? C.formatTime(liveNowSec()) : "") + " " + msg);
+    if (live.log.length > 40) live.log.length = 40;
+  }
+  function maybePlan() {
+    if (state.tab !== "live" || !live.dia || !live.data || live.applying || live.planning) return;
+    if (Date.now() - live.lastPlan < 29500) return;
+    runPlan();
+  }
+  function runPlan() {
+    live.planning = true; live.lastPlan = Date.now();
+    api("dias/" + encodeURIComponent(live.diaId)).then(function (d) {
+      live.planning = false;
+      if (state.tab !== "live" || !live.dia) return;
+      if (d.ok) setLiveDia(d.dia);
+      var r;
+      try { r = C.replan(live.dia, (live.data && live.data.trains) || [], liveNowSec(), {}); }
+      catch (e) { live.plan = { at: Date.now(), proposals: [], error: "計算できませんでした" }; drawPlan(); return; }
+      live.plan = { at: Date.now(), proposals: r.proposals, unresolved: r.unresolved };
+      drawPlan();
+      if (live.autoApply && r.proposals.length) applyProposals(r.proposals, true);
+    }).catch(function () { live.planning = false; });
+  }
+  function syncEditor(nd) {
+    if (state.dia && state.dia.id === nd.id && !state.dirty) {
+      state.dia = JSON.parse(JSON.stringify(nd)); state.baseUpdatedAt = nd.updatedAt;
+    }
+  }
+  function resendStaff(ids, done) {
+    var i = 0;
+    (function next() {
+      if (i >= ids.length) { done(); return; }
+      api("dias/" + encodeURIComponent(live.diaId) + "/send-staff", { method: "POST", body: { unyoId: ids[i++] } }).then(function (r) {
+        if (r.ok) (r.results || []).forEach(function (x) { planLog("スタフ " + x.unyo + " / " + x.user + ": " + (x.ok ? "送れました" : (x.message || "送れませんでした"))); });
+        else planLog("スタフを送れませんでした: " + (r.message || ""));
+        next();
+      });
+    })();
+  }
+  function applyProposals(list, isAuto) {
+    if (live.applying || !live.dia) return;
+    live.applying = true;
+    var orig = live.dia, d = orig, affected = [];
+    list.forEach(function (p) {
+      C.affectedUnyo(d, p).forEach(function (id) { if (affected.indexOf(id) < 0) affected.push(id); });
+      d = C.applyProposal(d, p);
+    });
+    var resend = !isAuto && live.resend;
+    api("dias/" + encodeURIComponent(orig.id), { method: "PUT", body: { dia: d, baseUpdatedAt: orig.updatedAt } }).then(function (r) {
+      function finish() { live.applying = false; live.plan = null; live.lastPlan = 0; drawPlan(); }
+      if (r.ok) {
+        setLiveDia(r.dia); syncEditor(r.dia);
+        list.forEach(function (p) { planLog((isAuto ? "自動で直しました: " : "直しました: ") + p.text); });
+        if (resend && affected.length) resendStaff(affected, finish); else finish();
+        return;
+      }
+      if (r._status === 409 && r.dia) { setLiveDia(r.dia); planLog("ほかの人が先に保存したので、最新のダイヤで案を作り直します"); finish(); return; }
+      planLog("保存できませんでした: " + (r.message || "")); finish();
+    }).catch(function () { live.applying = false; planLog("通信できませんでした"); drawPlan(); });
+    drawPlan();
+  }
+  function drawPlan() {
+    var box = live.planBox; if (!box) return;
+    clear(box);
+    box.appendChild(h("h3", { text: "運転整理" }));
+    if (!live.dia) { box.appendChild(h("p", { class: "muted", text: "今の運行が決まると、遅れに合わせた案を出します。" })); return; }
+    box.appendChild(h("div", { class: "row", style: "margin-bottom:8px" },
+      h("label", null, h("input", { type: "checkbox", checked: live.autoApply, onchange: function (e) {
+        live.autoApply = e.target.checked;
+        if (live.autoApply && live.plan && live.plan.proposals.length) applyProposals(live.plan.proposals, true);
+      } }), " 自動で反映する (スタフは送り直しません)"),
+      h("label", null, h("input", { type: "checkbox", checked: live.resend, onchange: function (e) { live.resend = e.target.checked; } }), " 担当者にスタフを送り直す"),
+      h("button", { class: "small", type: "button", text: "いま計算し直す", disabled: live.applying || live.planning, onclick: function () { live.lastPlan = 0; maybePlan(); } })));
+    var p = live.plan;
+    if (!p) box.appendChild(h("p", { class: "muted", text: live.applying ? "反映しています…" : "計算しています…" }));
+    else if (p.error) box.appendChild(h("p", { class: "bad", text: p.error }));
+    else {
+      box.appendChild(h("p", { class: "muted", text: "30秒ごとに計算します (この画面を開いている間だけ動きます)。" }));
+      if (!p.proposals.length) box.appendChild(h("p", { class: "ok", text: "いまのところ、直す案はありません。" }));
+      else box.appendChild(h("ul", { class: "plan-list" }, p.proposals.map(function (pr) {
+        var kindText = { wait: "待たせる", swap: "運用を入れ替え", late: "遅らせる" }[pr.kind] || pr.kind;
+        return h("li", null, h("span", { class: "chip", style: "background:#6e7076", text: kindText }), " " + pr.text + " ",
+          h("button", { class: "small primary", type: "button", text: "反映", disabled: live.applying, onclick: function () { applyProposals([pr], false); } }));
+      })));
+      if (p.unresolved && p.unresolved.length) box.appendChild(h("div", { class: "notice warn", text: "予測では、直しきれない所が " + p.unresolved.length + " 件あります。" }));
+    }
+    if (live.log.length) {
+      box.appendChild(h("h3", { text: "記録" }));
+      box.appendChild(h("ul", { class: "plan-log" }, live.log.slice(0, 12).map(function (m) { return h("li", { text: m }); })));
+    }
+  }
+
   function drawLive(top, strips, list) {
     var r = live.data; if (!r) return;
     clear(top); clear(strips); clear(list);
@@ -682,18 +912,92 @@
     LINES.lines.forEach(function (line) {
       strips.appendChild(stripFor(line, gt, dia, nowSec));
     });
-    list.appendChild(h("h3", { text: "走っている列車" }));
-    if (!gt.length) { list.appendChild(h("p", { class: "muted", text: "いま位置の届いている列車はありません。" })); return; }
     var typeOf = {};
     if (dia) dia.trains.forEach(function (t) { typeOf[t.no] = t; });
+    // 車両基地 (車庫・留置にいる列車がいるときだけ)
+    var depotBox = depotPanel(gt, typeOf);
+    if (depotBox) strips.appendChild(depotBox);
+    list.appendChild(h("h3", { text: "走っている列車" }));
+    if (!gt.length) { list.appendChild(h("p", { class: "muted", text: "いま位置の届いている列車はありません。" })); return; }
+    var hasSpeed = gt.some(function (g) { return typeof g.speed === "number"; });
     list.appendChild(h("div", { class: "table-wrap" }, h("table", { class: "t" },
-      h("tr", null, ["番号", "種別", "区間", "運転士", "遅れ", "受信"].map(function (x) { return h("th", { text: x }); })),
+      h("tr", null, ["番号", "種別", "いまどこ", hasSpeed ? "速度" : null, "運転士", "遅れ", "受信"].filter(Boolean).map(function (x) { return h("th", { text: x }); })),
       gt.map(function (g) {
         var tr = g.no ? typeOf[g.no] : null;
         var ago = g.at ? Math.max(0, Math.round((nowMs - g.at) / 1000)) : null;
-        return h("tr", null, h("td", { text: g.no || g.unit || g.key }), h("td", null, tr ? typeChip(tr.type) : ""), h("td", { text: g.from + "→" + g.to }),
+        return h("tr", null, h("td", { text: g.no || g.unit || g.key }), h("td", null, tr ? typeChip(tr.type) : ""), h("td", { text: whereText(g) }),
+          hasSpeed ? h("td", { class: "num", text: typeof g.speed === "number" ? String(Math.round(g.speed)) : "" }) : null,
           h("td", { text: g.driver || "" }), h("td", null, delayText(g.delaySec)), h("td", { class: "muted", text: ago == null ? "" : ago + "秒前" }));
       }))));
+  }
+  // ---- 番線 ----
+  // "2" "2番線" "2番" -> 2。数字でなければ null
+  function trackNum(tk) {
+    if (tk == null) return null;
+    var m = /^\s*(\d+)\s*(番線|番)?\s*$/.exec(String(tk));
+    return m ? +m[1] : null;
+  }
+  function trackText(tk) {
+    if (tk == null || tk === "") return "";
+    var n = trackNum(tk);
+    return n != null ? n + "番線" : String(tk);
+  }
+  function trackShort(tk) {
+    var n = trackNum(tk);
+    return n != null ? n + "番" : (tk ? String(tk) : "");
+  }
+  function isDepotTrain(g) {
+    var dp = LINES.depot;
+    return (dp && g.station === dp.name) || /車庫|留置/.test(String(g.track || ""));
+  }
+  function whereText(g) {
+    if (g.stopped || g.station) {
+      var tk = trackText(g.track);
+      return (g.station || "") + (tk ? " " + tk : "") + (g.stopped ? " 停車中" : "");
+    }
+    return g.from + "→" + g.to + " 走行中 " + Math.round((g.progress || 0) * 100) + "%";
+  }
+  // 駅1つ分の番線の枠。nTracks 本 + 数字でない / 範囲外の番線は追加の枠
+  function slotsFor(nTracks, trainsHere, typeOf) {
+    var fills = {}, extras = {};
+    trainsHere.forEach(function (g) {
+      var n = trackNum(g.track);
+      var label = n != null ? (n >= 1 && n <= nTracks ? null : n + "番線") : (g.track ? String(g.track) : "番線不明");
+      var tr = g.no ? typeOf[g.no] : null;
+      var item = { no: g.no || g.unit || g.key || "", col: fixColor(tr ? LINES.types[tr.type] : "#444") };
+      var bucket = label == null ? fills : extras, key = label == null ? n : label;
+      (bucket[key] = bucket[key] || []).push(item);
+    });
+    var out = [];
+    function slot(label, items, extra) {
+      var filled = items && items.length;
+      var s = h("span", { class: "tk-slot" + (filled ? " fill" : "") + (extra ? " extra" : ""), title: label + (filled ? " " + items.map(function (x) { return x.no; }).join(" ") : "") },
+        h("span", { class: "tk-l", text: label }),
+        filled ? h("span", { class: "tk-t", text: items.map(function (x) { return x.no; }).join(" ") }) : null);
+      if (filled) s.style.background = items[0].col;
+      return s;
+    }
+    for (var i = 1; i <= nTracks; i++) out.push(slot(i + "番", fills[i], false));
+    Object.keys(extras).forEach(function (k) { out.push(slot(k, extras[k], true)); });
+    return out;
+  }
+  function tracksRow(line, gt, typeOf) {
+    var tracks = LINES.tracks || {};
+    var blocks = line.st.map(function (name) {
+      var n = tracks[name] == null ? 1 : tracks[name];
+      var here = gt.filter(function (g) { return g.station === name && !isDepotTrain(g); });
+      var slots = slotsFor(n, here, typeOf);
+      return h("div", { class: "tk-st" }, h("div", { class: "tk-name", text: name }),
+        h("div", { class: "tk-slots" }, slots.length ? slots : h("span", { class: "muted tk-none", text: "未開業" })));
+    });
+    return h("div", { class: "tracks-row" }, h("div", { class: "tk-title", text: "駅の番線" }), h("div", { class: "tk-blocks" }, blocks));
+  }
+  function depotPanel(gt, typeOf) {
+    var dp = LINES.depot; if (!dp) return null;
+    var here = gt.filter(isDepotTrain);
+    if (!here.length) return null;
+    return h("div", { class: "panel" }, h("h3", { text: dp.name + " (" + dp.station + ")" }),
+      h("div", { class: "tk-slots depot" }, slotsFor(dp.tracks, here, typeOf)));
   }
   function delayText(d) {
     if (d == null) return h("span", { class: "muted", text: "—" });
@@ -708,7 +1012,7 @@
     function xOf(d) { return x0 + d / total * (x1 - x0); }
     var svg = sv("svg", { viewBox: "0 0 " + W + " 150" });
     line.st.forEach(function (n, i) {
-      svg.appendChild(sv("line", { x1: xOf(cum[i]), x2: xOf(cum[i]), y1: yTrack - 12, y2: yTrack + 12, stroke: "#888", "stroke-width": 1 }));
+      svg.appendChild(sv("line", { class: "tick", x1: xOf(cum[i]), x2: xOf(cum[i]), y1: yTrack - 12, y2: yTrack + 12 }));
       svg.appendChild(sv("text", { x: xOf(cum[i]), y: 14, "text-anchor": "middle", text: n }));
     });
     line.single.forEach(function (isSingle, i) {
@@ -735,11 +1039,15 @@
       if (b < 0) b = a;
       var d = cum[a] + (cum[b] - cum[a]) * (g.progress || 0);
       var up = b < a;
+      // 駅に停まっているときは、駅の位置にぴったり置く
+      var si = g.station ? line.st.indexOf(g.station) : -1;
+      if (g.stopped && si >= 0) d = cum[si];
       var tr = g.no ? typeOf[g.no] : null;
       var col = fixColor(tr ? LINES.types[tr.type] : "#444");
       var cy = up ? yUp : yDown, cx = xOf(d);
-      svg.appendChild(sv("circle", { cx: cx, cy: cy, r: 9, fill: col, stroke: "#fff", "stroke-width": 2 }));
-      svg.appendChild(sv("text", { x: cx, y: up ? cy + 24 : cy - 14, "text-anchor": "middle", style: "font-weight:bold", text: (g.no || "") + (g.driver ? " " + g.driver : "") }));
+      svg.appendChild(sv("circle", { class: "mk", cx: cx, cy: cy, r: 9, fill: col, "stroke-width": 2 }));
+      var tkLabel = g.stopped && g.track ? " " + trackShort(g.track) : "";
+      svg.appendChild(sv("text", { x: cx, y: up ? cy + 24 : cy - 14, "text-anchor": "middle", style: "font-weight:bold", text: (g.no || "") + tkLabel + (g.driver ? " " + g.driver : "") }));
       if (g.delaySec != null && g.delaySec >= 60) {
         var bad = g.delaySec >= 180, label = "+" + Math.round(g.delaySec / 60) + "分";
         var by = up ? cy + 30 : cy - 46;
@@ -747,7 +1055,8 @@
         svg.appendChild(sv("text", { x: cx, y: by + 10, "text-anchor": "middle", style: "fill:#fff;font-weight:bold", text: label }));
       }
     });
-    return h("div", { class: "panel strip" }, h("h3", null, h("span", { class: "dot", style: "background:" + fixColor(line.color) }), line.name), svg);
+    return h("div", { class: "panel strip" }, h("h3", null, h("span", { class: "dot", style: "background:" + fixColor(line.color) }), line.name),
+      h("div", { class: "strip-svg" }, svg), tracksRow(line, gt, typeOf));
   }
 
   // ---------- 起動 ----------

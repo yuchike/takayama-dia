@@ -25,15 +25,29 @@
     mkTrain("202", "A", "普通", "up", "足洗", "高山", 3),
     mkTrain("203", "A", "急行", "down", "高山", "足洗", 20),
     mkTrain("204", "A", "急行", "up", "足洗", "高山", 20),
-    mkTrain("301", "K", "普通", "down", "京堂", "平城山", 5)
+    mkTrain("301", "K", "普通", "down", "京堂", "平城山", 5),
+    // 予定ではもう出ているのに、ゲームの位置が届いていない列車 (運転整理の「遅らせる」案の見本)
+    mkTrain("108", "T", "普通", "down", "京堂", "桜ヶ丘", 2),
+    mkTrain("109", "T", "普通", "up", "桜ヶ丘", "京堂", 22)
   ];
+  // 備考の見本 (4番目の要素)
+  function noteStop(no, station, text) {
+    trains.forEach(function (t) { if (t.no === no) t.stops.forEach(function (s) { if (s[0] === station) s[3] = text; }); });
+  }
+  noteStop("101", "西京堂", "交代");
+  noteStop("101", "高山", "待避");
+  noteStop("101", "北桜ヶ丘", "京急");
+  noteStop("101", "桜ヶ丘", "回送へ折り返し");
+  noteStop("102", "高山", "待避");
+  trains.forEach(function (t) { if (t.no === "101") t.note = "3〜6入換 担当 持切"; });
   function ids(nos) { return nos.map(function (n) { return trains.filter(function (t) { return t.no === n; })[0].id; }); }
   var dias = [{
     id: "d_mock1", name: "テストダイヤ", date: today, updatedAt: now0, updatedBy: "テスト駅長",
     trains: trains,
     unyo: [
-      { id: "u_mock1", name: "A1", trainIds: ids(["101", "102"]), crew: [{ userId: "11", name: "やまだ", role: "運転士" }], staffKey: "mockstaffkey1" },
-      { id: "u_mock2", name: "A2", trainIds: ids(["103", "106"]), crew: [], staffKey: "mockstaffkey2" }
+      { id: "u_mock1", name: "A1", trainIds: ids(["101", "102"]), crew: [{ userId: "11", name: "やまだ", role: "運転士" }], staffKey: "mockstaffkey0001" },
+      { id: "u_mock2", name: "A2", trainIds: ids(["103", "106"]), crew: [], staffKey: "mockstaffkey0002" },
+      { id: "u_mock3", name: "A3", trainIds: ids(["108", "109"]), crew: [{ userId: "12", name: "さとう", role: "運転士" }], staffKey: "mockstaffkey0003" }
     ]
   }];
   var activeId = "d_mock1";
@@ -44,7 +58,8 @@
   function find(id) { return dias.filter(function (d) { return d.id === id; })[0]; }
 
   // 動く列車: 予定を基準に、遅れをつけてゲームの位置を作る
-  var delays = { "101": 0, "103": 95, "105": 240, "102": 20, "104": -30, "201": 130, "202": 0 };
+  // 101 は約3分遅れ。108 と 202 は一覧に入れない = 予定では出発しているのに位置が届いていない
+  var delays = { "101": 180, "103": 95, "105": 240, "102": 20, "104": -30, "201": 130 };
   function liveTrains() {
     var d = find(activeId); if (!d) return [];
     var nowSec = C.secondsOfDia(d.date, Date.now());
@@ -57,8 +72,12 @@
       var line = C.getLine(t.line), up = C.dirOf(t) === "up";
       var seg = p.segIdx, fr = p.frac;
       var from = up ? line.st[seg + 1] : line.st[seg], to = up ? line.st[seg] : line.st[seg + 1];
-      out.push({ key: "unit" + t.no, no: t.no, line: t.line, from: from, to: to, progress: up ? 1 - fr : fr, speed: p.stopped ? 0 : 40 + (seg * 7) % 50, driver: "ドライバー" + t.no, unit: "5000系 " + t.no, at: Date.now() - 1000, delaySec: delay });
+      out.push({ key: "unit" + t.no, no: t.no, line: t.line, from: from, to: to, progress: up ? 1 - fr : fr, speed: p.stopped ? 0 : 40 + (seg * 7) % 50, driver: "ドライバー" + t.no, unit: "5000系 " + t.no, at: Date.now() - 1000, delaySec: delay,
+        station: p.stopped ? p.station : null, track: p.stopped ? "1" : null, stopped: !!p.stopped });
     });
+    // 見本の固定データ: 高山 2番線に停車中 / 寺沢 待避線に停車中
+    out.push({ key: "unit107", no: "107", line: "T", from: "高山", to: "西高山", progress: 0, speed: 0, driver: "ドライバー107", unit: "5000系 107", at: Date.now() - 2000, delaySec: 15, station: "高山", track: "2", stopped: true });
+    out.push({ key: "unit106", no: "106", line: "T", from: "寺沢", to: "山丘", progress: 0, speed: 0, driver: "ドライバー106", unit: "5000系 106", at: Date.now() - 3000, delaySec: 70, station: "寺沢", track: "待避線", stopped: true });
     return out;
   }
 

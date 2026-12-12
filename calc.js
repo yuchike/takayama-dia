@@ -322,6 +322,528 @@
     return m[1] + n;
   };
 
+  // ================= 交換・退避 / 自動ダイヤ / 運転整理 =================
+  var HW = 60;
+  function clone(x) { return JSON.parse(JSON.stringify(x)); }
+  function rnd(p) { return p + "_" + Math.random().toString(36).slice(2, 10); }
+  function typeRank(t) { var i = Object.keys(LINES.types).indexOf(t); return i < 0 ? 0 : i; }
+  function tracksOf(line, idx) { var t = (LINES.tracks || {})[line.st[idx]]; return t == null ? 1 : t; }
+  // 駅に同時にいてよい列車の数 (始発・終着の端駅は折り返せるので無制限)
+  function capOf(line, idx) {
+    if (idx === 0 || idx === line.st.length - 1) return Infinity;
+    return Math.max(1, tracksOf(line, idx));
+  }
+
+  // ---- 備考 ----
+  DiaCalc.mergeNote = function (old, adds) {
+    var parts = old ? String(old).split("・").filter(Boolean) : [];
+    (adds || []).forEach(function (a) { if (a && parts.indexOf(a) < 0) parts.push(a); });
+    return parts.join("・");
+  };
+  // 備考から「交」「退」の印を出す (ダイヤグラム用)。なければ ""
+  DiaCalc.waitMark = function (stop) {
+    var n = stop && stop[3] ? String(stop[3]) : "";
+    return (/交換/.test(n) ? "交" : "") + (/退避|待避/.test(n) ? "退" : "");
+  };
+  // その駅の停車を addSec 延ばす (通過駅なら運転停車にする)。後ろもずらす。新しい stops を返す
+  DiaCalc.extendWait = function (stops, idx, addSec, notes) {
+    var s0 = stops[idx], dep = DiaCalc.parseTime(s0 && s0[2]);
+    var out = stops.map(function (s) { return s.slice(); });
+    if (dep == null || !addSec) return out;
+    var wasPass = s0[1] === "レ";
+    if (wasPass) out[idx][1] = DiaCalc.formatTime(dep);
+    out = DiaCalc.editStopTime(out, idx, "dep", dep + addSec, true);
+    var add = (notes || []).slice();
+    if (wasPass) add.push("運転停車");
+    if (add.length) out[idx][3] = DiaCalc.mergeNote(out[idx][3], add);
+    return out;
+  };
+  // 列車全体を delta 秒ずらした stops
+  DiaCalc.shiftStops = function (stops, delta) {
+    if (!delta) return stops.map(function (s) { return s.slice(); });
+    var d0 = DiaCalc.parseTime(stops[0][2]);
+    return DiaCalc.editStopTime(stops, 0, "dep", d0 + delta, true);
+  };
+  // 時刻が cutoff より後の着・発だけ d 秒ずらす (遅れの予測用)
+  function shiftEventsAfter(stops, cutoff, d) {
+    return stops.map(function (s) {
+      var o = s.slice();
+      if (o[1] !== "" && o[1] !== "レ") { var a = DiaCalc.parseTime(o[1]); if (a != null && a > cutoff) o[1] = DiaCalc.formatTime(a + d); }
+      if (o[2] !== "") { var b = DiaCalc.parseTime(o[2]); if (b != null && b > cutoff) o[2] = DiaCalc.formatTime(b + d); }
+      return o;
+    });
+  }
+
+  // ---- 列車の節点 ----
+  function buildNodes(stops, line) {
+    var out = [];
+    for (var i = 0; i < stops.length; i++) {
+      var s = stops[i], idx = line.st.indexOf(s[0]);
+      if (idx < 0) return null;
+      var pass = s[1] === "レ", dep = DiaCalc.parseTime(s[2]), arr;
+      if (i === 0) { if (dep == null) return null; arr = dep; pass = false; }
+      else if (i === stops.length - 1) { arr = pass ? dep : DiaCalc.parseTime(s[1]); if (arr == null) return null; dep = arr; }
+      else { arr = pass ? dep : DiaCalc.parseTime(s[1]); if (arr == null || dep == null) return null; }
+      out.push({ idx: idx, name: s[0], arr: arr, dep: dep, pass: pass });
+    }
+    return out.length >= 2 ? out : null;
+  }
+  function addToCtx(ctx, N, arrs, deps) {
+    var m = N.nodes.length, j, sg;
+    for (j = 0; j < m - 1; j++) {
+      var lo = Math.min(N.nodes[j].idx, N.nodes[j + 1].idx), hi = Math.max(N.nodes[j].idx, N.nodes[j + 1].idx);
+      for (sg = lo; sg < hi; sg++) (ctx.occ[sg] = ctx.occ[sg] || []).push({ s: deps[j], e: arrs[j + 1], dir: N.dir, id: N.id, no: N.no });
+    }
+    for (j = 0; j < m; j++) {
+      var a = j === 0 ? deps[0] : arrs[j], d = j === 0 ? deps[0] : (j === m - 1 ? arrs[j] : deps[j]);
+      (ctx.pres[N.nodes[j].idx] = ctx.pres[N.nodes[j].idx] || []).push({ a: a, d: d, id: N.id, no: N.no, dir: N.dir });
+    }
+  }
+  function covers(p, t) { return p.d > p.a ? (p.a <= t && t < p.d) : p.a === t; }
+
+  // 節 (a 〜 b) を、a で w 秒待って走れるか。collect なら邪魔な列車の一覧、でなければ true=だめ
+  function checkSection(ctx, line, N, a, b, offIn, w, hw, collect) {
+    var nodes = N.nodes, bl = [], bad = false;
+    function arrT(j) { return nodes[j].arr + offIn + (j > a ? w : 0); }
+    function depT(j) { return nodes[j].dep + offIn + w; }
+    function hit(q, opp, ahead) {
+      bad = true;
+      if (collect) bl.push({ id: q.id, no: q.no, opp: opp, ahead: ahead });
+      return !collect;
+    }
+    var j, sg, k;
+    for (j = a; j < b; j++) {
+      var s = depT(j), e = arrT(j + 1);
+      var lo = Math.min(nodes[j].idx, nodes[j + 1].idx), hi = Math.max(nodes[j].idx, nodes[j + 1].idx);
+      for (sg = lo; sg < hi; sg++) {
+        var list = ctx.occ[sg] || [];
+        for (k = 0; k < list.length; k++) {
+          var q = list[k];
+          if (q.id === N.id) continue;
+          if (q.dir !== N.dir) {
+            if (line.single[sg] && s < q.e && q.s < e) { if (hit(q, true, false)) return true; }
+          } else if (!((s >= q.s + hw && e >= q.e + hw) || (s + hw <= q.s && e + hw <= q.e))) {
+            if (hit(q, false, q.s < s - w)) return true;
+          }
+        }
+      }
+    }
+    function presTest(idx, aT, dT) {
+      var cap = capOf(line, idx);
+      if (cap === Infinity) return false;
+      var list = ctx.pres[idx] || [], tests = [aT], i, t, cnt, found;
+      for (i = 0; i < list.length; i++) if (list[i].a > aT && list[i].a < dT) tests.push(list[i].a);
+      for (var ti = 0; ti < tests.length; ti++) {
+        t = tests[ti]; cnt = 1; found = [];
+        for (i = 0; i < list.length; i++) if (list[i].id !== N.id && covers(list[i], t)) { cnt++; found.push(list[i]); }
+        if (cnt > cap) {
+          for (i = 0; i < found.length; i++) if (hit(found[i], found[i].dir !== N.dir, found[i].a < aT)) return true;
+          if (!collect) return true;
+        }
+      }
+      return false;
+    }
+    for (j = a; j <= b; j++) {
+      var aT, dT;
+      if (j === a) {
+        if (a === 0) { aT = dT = depT(0); } else { aT = arrT(a); dT = depT(a); }
+      } else if (j === b) { aT = dT = arrT(b); }
+      else { aT = arrT(j); dT = depT(j); }
+      if (presTest(nodes[j].idx, aT, dT)) return true;
+    }
+    return collect ? bl : bad;
+  }
+  function candidatesFor(ctx, N, a, b, offIn, hw, maxW) {
+    var nodes = N.nodes, nt = [nodes[a].dep + offIn], pt = [], j, k, set = {}, out = [];
+    for (j = a + 1; j <= b; j++) { nt.push(nodes[j].arr + offIn); if (j < b) nt.push(nodes[j].dep + offIn); }
+    for (j = a; j <= b; j++) {
+      var pl = ctx.pres[nodes[j].idx] || [];
+      for (k = 0; k < pl.length; k++) { pt.push(pl[k].a); pt.push(pl[k].d); }
+      if (j < b) {
+        var lo = Math.min(nodes[j].idx, nodes[j + 1].idx), hi = Math.max(nodes[j].idx, nodes[j + 1].idx);
+        for (var sg = lo; sg < hi; sg++) {
+          var ol = ctx.occ[sg] || [];
+          for (k = 0; k < ol.length; k++) { pt.push(ol[k].s); pt.push(ol[k].e); }
+        }
+      }
+    }
+    var cs = [0, hw, -hw];
+    for (var x = 0; x < nt.length; x++) for (var y = 0; y < pt.length; y++) for (var c = 0; c < 3; c++) {
+      var w = pt[y] - nt[x] + cs[c];
+      if (w > 0 && w <= maxW && !set[w]) { set[w] = 1; out.push(w); }
+    }
+    out.sort(function (p, q) { return p - q; });
+    return out;
+  }
+  // 1本を、置かれた列車をよけて入れる。待ちは始発と tracks>=2 の駅だけ
+  function solveTrain(ctx, line, N, o) {
+    var nodes = N.nodes, m = nodes.length, W = [0], j;
+    for (j = 1; j < m - 1; j++) if (capOf(line, nodes[j].idx) !== Infinity && tracksOf(line, nodes[j].idx) >= 2) W.push(j);
+    var waits = [], offs = [], budget = o.budget;
+    function rec(k, offIn) {
+      if (k === W.length) return true;
+      var a = W[k], b = k + 1 < W.length ? W[k + 1] : m - 1;
+      offs[k] = offIn;
+      var canW = o.now == null || nodes[a].dep + offIn >= o.now;
+      var w = 0, cands = null, i = 0;
+      for (;;) {
+        if (--budget < 0) return false;
+        if (!checkSection(ctx, line, N, a, b, offIn, w, o.hw, false)) {
+          waits[k] = w;
+          if (rec(k + 1, offIn + w)) return true;
+        }
+        if (!canW) return false;
+        if (!cands) cands = candidatesFor(ctx, N, a, b, offIn, o.hw, o.maxW);
+        if (i >= cands.length) return false;
+        w = cands[i++];
+      }
+    }
+    var ok = rec(0, N.off0);
+    return { ok: ok, W: W, waits: waits, offs: offs,
+      blockers: function (k, w) {
+        var a = W[k], b = k + 1 < W.length ? W[k + 1] : m - 1;
+        return checkSection(ctx, line, N, a, b, offs[k], w, o.hw, true);
+      } };
+  }
+  function noteFor(bl) {
+    var notes = [], kinds = [], others = [], seen = {};
+    bl.forEach(function (x) {
+      var key = (x.opp ? "o" : x.ahead ? "a" : "p") + x.no;
+      if (seen[key]) return; seen[key] = 1;
+      if (x.opp) { notes.push("交換 " + x.no); kinds.push("交換"); others.push(x.no); }
+      else if (x.ahead) { if (notes.indexOf("間隔調整") < 0) { notes.push("間隔調整"); kinds.push("間隔"); } }
+      else { notes.push("退避 " + x.no); kinds.push("退避"); others.push(x.no); }
+    });
+    return { notes: notes, kinds: kinds, others: others };
+  }
+  function countConflicts(dia) {
+    var n = 0;
+    LINES.lines.forEach(function (l) {
+      DiaCalc.detectConflicts(dia.trains, l.id).forEach(function (c) { if (c.kind === "conflict") n++; });
+    });
+    return n;
+  }
+  DiaCalc.countConflicts = countConflicts;
+
+  // ---- 1. 衝突をなくす ----
+  // 優先: すでに走っている列車 > 速い種別 > 早い列車。あとから入れる列車が、手前の待てる駅で待つ
+  DiaCalc.resolveConflicts = function (dia, opts) {
+    opts = opts || {};
+    var hw = opts.headway != null ? opts.headway : HW;
+    var turn = opts.turnaround != null ? opts.turnaround : LINES.turnaround;
+    var maxIter = opts.maxIter || 2000, now = opts.now != null ? opts.now : null, maxW = opts.maxWait || 5400;
+    var work = clone(dia), trains = work.trains || [];
+    var nomStops = {}, info = {}, ids = [];
+    trains.forEach(function (t) {
+      nomStops[t.id] = t.stops.map(function (s) { return s.slice(); });
+      var line = DiaCalc.getLine(t.line); if (!line) return;
+      var nodes = buildNodes(t.stops || [], line); if (!nodes) return;
+      info[t.id] = { t: t, line: line, nodes: nodes, dir: DiaCalc.dirOf(t), nomDep: nodes[0].dep, nomArr: nodes[nodes.length - 1].arr, rank: typeRank(t.type) };
+      ids.push(t.id);
+    });
+    var prevOf = {};
+    (work.unyo || []).forEach(function (u) { (u.trainIds || []).forEach(function (id, i) { if (i > 0) prevOf[id] = u.trainIds[i - 1]; }); });
+    var minDep = {}, prio = {}, res = null, again = true, round = 0;
+    var maxRounds = Math.min(maxIter, 60);
+
+    function runRound() {
+      var order = ids.slice().sort(function (x, y) {
+        var a = info[x], b = info[y];
+        var pa = prio[x] || 0, pb = prio[y] || 0; if (pa !== pb) return pb - pa;
+        var sa = now != null && a.nomDep < now ? 1 : 0, sb = now != null && b.nomDep < now ? 1 : 0; if (sa !== sb) return sb - sa;
+        if (a.rank !== b.rank) return b.rank - a.rank;
+        if (a.nomDep !== b.nomDep) return a.nomDep - b.nomDep;
+        return String(a.t.no) < String(b.t.no) ? -1 : 1;
+      });
+      var ctxs = {}, out = {}, failed = [];
+      order.forEach(function (id) {
+        var I = info[id], ctx = ctxs[I.line.id] = ctxs[I.line.id] || { occ: {}, pres: {} };
+        var N = { id: id, no: I.t.no, dir: I.dir, nodes: I.nodes, off0: Math.max(0, (minDep[id] || 0) - I.nodes[0].dep) };
+        var sol = solveTrain(ctx, I.line, N, { budget: Math.max(20000, maxIter * 100), hw: hw, maxW: maxW, now: now });
+        var m = I.nodes.length, arrs = [], deps = [], off = N.off0, wl = [], k, j;
+        var wmap = {};
+        if (sol.ok) sol.W.forEach(function (j2, kk) { if (sol.waits[kk] > 0) wmap[j2] = kk; });
+        else failed.push(id);
+        for (j = 0; j < m; j++) {
+          var w = (sol.ok && wmap[j] != null) ? sol.waits[wmap[j]] : 0;
+          arrs[j] = j === 0 ? I.nodes[0].dep + off + w : I.nodes[j].arr + off;
+          deps[j] = j === m - 1 ? arrs[j] : I.nodes[j].dep + off + w;
+          if (w > 0) {
+            var bl = sol.blockers(wmap[j], w - 1);
+            var nf = Array.isArray(bl) && bl.length ? noteFor(bl) : { notes: ["待機"], kinds: ["待機"], others: [] };
+            wl.push({ j: j, w: w, notes: nf.notes, kinds: nf.kinds, others: nf.others });
+          }
+          off += w;
+        }
+        addToCtx(ctx, N, arrs, deps);
+        out[id] = { waits: wl, off0: N.off0, finalDep: deps[0], finalArr: arrs[m - 1], failed: !sol.ok };
+      });
+      return { out: out, failed: failed };
+    }
+
+    while (again && round < maxRounds) {
+      round++;
+      res = runRound(); again = false;
+      res.failed.forEach(function (id) { if ((prio[id] || 0) < 3) { prio[id] = (prio[id] || 0) + 1; again = true; } });
+      ids.forEach(function (n) {
+        var p = prevOf[n]; if (!p || !info[p] || !res.out[n] || !res.out[p]) return;
+        var D = res.out[p].finalArr - info[p].nomArr;
+        var slack = Math.max(0, info[n].nomDep - info[p].nomArr - turn);
+        var target = info[n].nomDep + Math.max(0, D - slack);
+        if (res.out[n].finalDep < target) { minDep[n] = Math.max(minDep[n] || 0, target); again = true; }
+      });
+    }
+    var changes = [], unresolved = [];
+    trains.forEach(function (t) {
+      var r = res && res.out[t.id]; if (!r) return;
+      var stops = nomStops[t.id];
+      if (r.off0 > 0) stops = DiaCalc.shiftStops(stops, r.off0);
+      r.waits.forEach(function (wt) {
+        var notes = wt.notes.filter(function (x) { return x !== "待機"; });
+        stops = DiaCalc.extendWait(stops, wt.j, wt.w, notes);
+        changes.push({ trainNo: t.no, trainId: t.id, station: stops[wt.j][0], addSec: wt.w, reason: wt.notes.join("・"), kinds: wt.kinds, others: wt.others, notes: notes });
+      });
+      t.stops = stops;
+      if (r.failed) unresolved.push({ type: "placement", trainNo: t.no, message: "列車 " + t.no + " は、ぶつからない時刻を見つけられませんでした" });
+    });
+    if (again) unresolved.push({ type: "iter", message: "くり返しの上限に達しました" });
+    LINES.lines.forEach(function (l) {
+      DiaCalc.detectConflicts(trains, l.id).forEach(function (c) {
+        if (c.kind !== "conflict") return;
+        if (now != null && c.t1 < now) return;
+        unresolved.push({ type: "conflict", line: l.id, trainNo: c.aNo, message: c.from + "〜" + c.to + " で 列車 " + c.aNo + " と " + c.bNo + " がぶつかります" });
+      });
+    });
+    (work.unyo || []).forEach(function (u) {
+      DiaCalc.checkUnyo(u, trains, { turnaround: turn }).forEach(function (r, i) { if (!r.ok && i > 0 && prevOf[u.trainIds[i]] && minDep[u.trainIds[i]]) unresolved.push({ type: "unyo", message: "運用 " + u.name + ": " + r.message }); });
+    });
+    return { dia: work, changes: changes, unresolved: unresolved, rounds: round };
+  };
+
+  // ---- 2. 自動でダイヤを作る ----
+  DiaCalc.autoGenerate = function (params) {
+    params = params || {};
+    var start = DiaCalc.parseTime(params.start || "21:00:00"), end = DiaCalc.parseTime(params.end || "22:30:00");
+    if (start == null) start = 75600; if (end == null) end = start + 5400;
+    var turn = params.turnaround != null ? params.turnaround : LINES.turnaround;
+    var defs = (params.lines && params.lines.length ? params.lines : LINES.lines.map(function (l) { return { id: l.id }; }))
+      .filter(function (d) { return DiaCalc.getLine(d.id); }).map(function (d) {
+        var line = DiaCalc.getLine(d.id);
+        var pat = (d.pattern || []).filter(function (t) { return line.types[t]; });
+        return { id: d.id, line: line, share: d.share > 0 ? Math.floor(d.share) : 0, pattern: pat.length ? pat : ["普通"] };
+      });
+    var people = Math.max(1, Math.floor(params.people) || defs.length);
+    function fullRun(line, type) {
+      var seq = DiaCalc.typeStops(line.id, type, "down");
+      var s = DiaCalc.computeStops(line.id, type, "down", seq[0], seq[seq.length - 1], 0);
+      return DiaCalc.parseTime(s[s.length - 1][1]);
+    }
+    // 運用の数
+    if (!defs.every(function (d) { return d.share > 0; })) {
+      var len = defs.map(function (d) { return fullRun(d.line, d.line.types["普通"] ? "普通" : d.pattern[0]); });
+      var tot = len.reduce(function (a, b) { return a + b; }, 0);
+      defs.forEach(function (d) { d.share = 0; });
+      var left = people;
+      var byLen = defs.map(function (d, i) { return i; }).sort(function (a, b) { return len[b] - len[a]; });
+      byLen.forEach(function (i) { if (left > 0) { defs[i].share = 1; left--; } });
+      if (left > 0) {
+        var quota = defs.map(function (d, i) { return left * len[i] / tot; });
+        defs.forEach(function (d, i) { var f = Math.floor(quota[i]); d.share += f; left -= f; });
+        defs.map(function (d, i) { return i; }).sort(function (a, b) { return (quota[b] - Math.floor(quota[b])) - (quota[a] - Math.floor(quota[a])); })
+          .forEach(function (i) { if (left > 0) { defs[i].share++; left--; } });
+      }
+    }
+    var numbering = params.numbering || {}, trains = [], unyo = [], info = [];
+    defs.forEach(function (d, di) {
+      var line = d.line, k = d.share, last = line.st.length - 1;
+      var base = ({ T: 101, A: 201, K: 301 })[d.id] || (di + 1) * 100 + 1;
+      var nb = numbering[d.id] || {}, step = nb.step || 2;
+      var no = { down: nb.down != null ? +nb.down : base, up: nb.up != null ? +nb.up : base + 1 };
+      var avg = d.pattern.reduce(function (a, t) { return a + fullRun(line, t); }, 0) / d.pattern.length;
+      var C = 2 * avg + 2 * turn;
+      var units = [], j;
+      for (j = 0; j < k; j++) {
+        var phi = j * C / k, half = C / 2;
+        units.push({ at: phi < half ? 0 : 1, next: start + (phi < half ? phi : phi - half), ids: [], name: d.id + (j + 1) });
+      }
+      var cnt = 0, nTr = 0;
+      for (;;) {
+        var u = null;
+        units.forEach(function (x) { if (x.next <= end && (!u || x.next < u.next)) u = x; });
+        if (!u) break;
+        var type = d.pattern[cnt % d.pattern.length]; cnt++;
+        var dir = u.at === 0 ? "down" : "up";
+        var from = u.at === 0 ? line.st[0] : line.st[last], to = u.at === 0 ? line.st[last] : line.st[0];
+        var stops = DiaCalc.computeStops(line.id, type, dir, from, to, Math.round(u.next));
+        if (!stops) break;
+        var tr = { id: rnd("t"), no: String(no[dir]), line: line.id, type: type, dir: dir, stops: stops, note: "" };
+        no[dir] += step;
+        trains.push(tr); u.ids.push(tr.id); nTr++;
+        u.next = DiaCalc.parseTime(stops[stops.length - 1][1]) + turn;
+        u.at = 1 - u.at;
+      }
+      units.forEach(function (x) { unyo.push({ id: rnd("u"), name: x.name, trainIds: x.ids, crew: [] }); });
+      info.push({ id: d.id, name: line.name, unyo: k, trains: nTr, intervalMin: Math.round(C / k / 60 * 10) / 10 });
+    });
+    var rr = DiaCalc.resolveConflicts({ trains: trains, unyo: unyo }, { turnaround: turn });
+    var perLine = info.map(function (x) {
+      var ex = 0, ev = 0;
+      rr.changes.forEach(function (c) {
+        var t = rr.dia.trains.filter(function (tt) { return tt.id === c.trainId; })[0];
+        if (!t || t.line !== x.id) return;
+        if (c.kinds.indexOf("交換") >= 0) ex++;
+        if (c.kinds.indexOf("退避") >= 0) ev++;
+      });
+      x.exchange = ex; x.evade = ev; return x;
+    });
+    var summary = { lines: perLine, total: {
+      unyo: unyo.length, trains: trains.length,
+      exchange: perLine.reduce(function (a, x) { return a + x.exchange; }, 0),
+      evade: perLine.reduce(function (a, x) { return a + x.evade; }, 0) }, unresolved: rr.unresolved.length };
+    return { dia: { trains: rr.dia.trains, unyo: rr.dia.unyo }, summary: summary, changes: rr.changes, unresolved: rr.unresolved };
+  };
+
+  // ---- 3. 運転整理 ----
+  function byIdMap(list) { var m = {}; (list || []).forEach(function (x) { m[x.id] = x; }); return m; }
+  // trainId の到着が oldArr から遅れたぶんを、運用の次の列車へ伝える (dia を直接変える)
+  function propagateAfter(dia, trainId, oldArr, turn) {
+    var tm = byIdMap(dia.trains), cur = trainId, oldA = oldArr, guard = 0;
+    while (guard++ < 200) {
+      var u = null, i = -1;
+      (dia.unyo || []).forEach(function (x) { var k = (x.trainIds || []).indexOf(cur); if (k >= 0) { u = x; i = k; } });
+      if (!u || i + 1 >= u.trainIds.length) return;
+      var c = tm[cur], n = tm[u.trainIds[i + 1]]; if (!c || !n) return;
+      var D = DiaCalc.trainTimes(c).arr - oldA; if (!(D > 0)) return;
+      var nt = DiaCalc.trainTimes(n);
+      var need = Math.max(0, D - Math.max(0, nt.dep - oldA - turn));
+      if (!need) return;
+      n.stops = DiaCalc.shiftStops(n.stops, need);
+      cur = n.id; oldA = nt.arr;
+    }
+  }
+  function fmtD(sec) { return DiaCalc.formatDuration(sec); }
+
+  DiaCalc.replan = function (dia, live, nowSec, opts) {
+    opts = opts || {};
+    var turn = opts.turnaround != null ? opts.turnaround : LINES.turnaround;
+    live = live || [];
+    var fc = clone(dia), planById = byIdMap(dia.trains), liveBy = {};
+    live.forEach(function (l) { if (l && l.no != null) liveBy[l.no] = l; });
+    var haveLive = live.length > 0;
+    fc.trains.forEach(function (t) {
+      var tt = DiaCalc.trainTimes(t); if (tt.dep == null) return;
+      var e = liveBy[t.no];
+      if (e) { if (e.delaySec > 0) t.stops = shiftEventsAfter(t.stops, nowSec - e.delaySec, e.delaySec); }
+      else if (haveLive && tt.dep < nowSec - 60 && tt.arr != null && tt.arr > nowSec) t.stops = DiaCalc.shiftStops(t.stops, nowSec - tt.dep);
+    });
+    var fcById = byIdMap(fc.trains);
+    fc.unyo.forEach(function (u) {
+      for (var i = 1; i < u.trainIds.length; i++) {
+        var p = fcById[u.trainIds[i - 1]], n = fcById[u.trainIds[i]], pp = planById[u.trainIds[i - 1]], pn = planById[u.trainIds[i]];
+        if (!p || !n || !pp || !pn || liveBy[n.no]) continue;
+        var pt = DiaCalc.trainTimes(p), ppt = DiaCalc.trainTimes(pp), pnt = DiaCalc.trainTimes(pn), nt = DiaCalc.trainTimes(n);
+        var D = pt.arr - ppt.arr; if (!(D > 0)) continue;
+        var target = pnt.dep + Math.max(0, D - Math.max(0, pnt.dep - ppt.arr - turn));
+        if (nt.dep < target) n.stops = DiaCalc.shiftStops(n.stops, target - nt.dep);
+      }
+    });
+    var rr = DiaCalc.resolveConflicts(fc, { now: nowSec, turnaround: turn, headway: opts.headway });
+    var proposals = [];
+    // 遅らせる (まだ出ていない列車)
+    fc.trains.forEach(function (t) {
+      if (liveBy[t.no]) return;
+      var pt = planById[t.id]; if (!pt) return;
+      var sh = DiaCalc.trainTimes(t).dep - DiaCalc.trainTimes(pt).dep;
+      if (sh >= 30) proposals.push({ kind: "late", trainId: t.id, trainNo: t.no, addSec: sh,
+        text: t.no + "列車の発車を " + fmtD(sh) + " 遅らせる (前の列車の遅れ、または出発していないため)" });
+    });
+    // 待たせる
+    rr.changes.forEach(function (c) {
+      var parts = [];
+      if (c.kinds.indexOf("交換") >= 0) parts.push(c.others.filter(function (_, i) { return true; }).length ? "" : "");
+      var ex = [], ev = [];
+      (c.notes || []).forEach(function (n) { var m = /^(交換|退避) (.+)$/.exec(n); if (m) (m[1] === "交換" ? ex : ev).push(m[2]); });
+      var tail = [];
+      if (ex.length) tail.push(ex.join("・") + "列車と交換");
+      if (ev.length) tail.push(ev.join("・") + "列車を先に通す");
+      if (!tail.length) tail.push("間隔をあける");
+      proposals.push({ kind: "wait", trainId: c.trainId, trainNo: c.trainNo, station: c.station, addSec: c.addSec, notes: c.notes,
+        text: c.trainNo + "列車を " + c.station + " で " + fmtD(c.addSec) + " 待たせて " + tail.join("、") });
+      void parts;
+    });
+    // 運用の差し替え
+    var plU = dia.unyo || [];
+    fc.unyo.forEach(function (UA) {
+      for (var i = 0; i + 1 < UA.trainIds.length; i++) {
+        var L = fcById[UA.trainIds[i]], N = fcById[UA.trainIds[i + 1]], Np = planById[N && N.id];
+        if (!L || !N || !Np || liveBy[N.no]) continue;
+        var Lt = DiaCalc.trainTimes(L), Nplan = DiaCalc.trainTimes(Np).dep, delayN = DiaCalc.trainTimes(N).dep - Nplan;
+        if (delayN < 180 || Lt.arr == null) continue;
+        var best = null;
+        fc.unyo.forEach(function (UB) {
+          if (UB === UA) return;
+          for (var k = 0; k + 1 < UB.trainIds.length; k++) {
+            var M = fcById[UB.trainIds[k]], Mn = fcById[UB.trainIds[k + 1]], Mnp = planById[Mn && Mn.id];
+            if (!M || !Mn || !Mnp || liveBy[Mn.no]) continue;
+            var mt = DiaCalc.trainTimes(M), mnt = DiaCalc.trainTimes(Mn);
+            if (mt.to !== Lt.to || mnt.from !== Lt.to || mt.arr == null || !(mt.arr < Lt.arr)) continue;
+            if (mt.arr + turn > Nplan || mnt.dep < nowSec + 30) continue;
+            var mnPlan = DiaCalc.trainTimes(Mnp).dep;
+            var before = delayN + Math.max(0, mnt.dep - mnPlan);
+            var after = Math.max(0, Lt.arr + turn - mnPlan) + Math.max(0, mt.arr + turn - Nplan);
+            if (after < before && (!best || after < best.after)) best = { UB: UB, Mn: Mn, after: after, before: before };
+          }
+        });
+        if (best) proposals.push({ kind: "swap", unyoA: UA.id, unyoB: best.UB.id, fromTrainId: N.id, toTrainId: best.Mn.id,
+          text: UA.name + " の " + N.no + "列車から後ろと、" + best.UB.name + " の " + best.Mn.no + "列車から後ろを入れ替える (遅れの合計 " + fmtD(best.before) + " → " + fmtD(best.after) + ")" });
+      }
+    });
+    void plU;
+    return { proposals: proposals, forecastDia: rr.dia, changes: rr.changes, unresolved: rr.unresolved };
+  };
+
+  // 案が関係する運用の id
+  DiaCalc.affectedUnyo = function (dia, p) {
+    if (p.kind === "swap") return [p.unyoA, p.unyoB];
+    var out = [];
+    (dia.unyo || []).forEach(function (u) { if ((u.trainIds || []).indexOf(p.trainId) >= 0) out.push(u.id); });
+    return out;
+  };
+  // 案をダイヤに反映した新しいダイヤ (元は変えない)。反映でぶつかりが増えたら自動で直す
+  DiaCalc.applyProposal = function (dia, p, opts) {
+    opts = opts || {};
+    var turn = opts.turnaround != null ? opts.turnaround : LINES.turnaround;
+    var d = clone(dia), before = countConflicts(d);
+    var t = null;
+    d.trains.forEach(function (x) { if (x.id === p.trainId) t = x; });
+    if (p.kind === "wait" && t) {
+      var idx = -1; t.stops.forEach(function (s, i) { if (s[0] === p.station && i < t.stops.length - 1) idx = i; });
+      if (idx >= 0) {
+        var old = DiaCalc.trainTimes(t).arr;
+        t.stops = DiaCalc.extendWait(t.stops, idx, p.addSec, p.notes || []);
+        propagateAfter(d, t.id, old, turn);
+      }
+    } else if (p.kind === "late" && t) {
+      var old2 = DiaCalc.trainTimes(t).arr;
+      t.stops = DiaCalc.shiftStops(t.stops, p.addSec);
+      propagateAfter(d, t.id, old2, turn);
+    } else if (p.kind === "swap") {
+      var A = null, B = null;
+      d.unyo.forEach(function (u) { if (u.id === p.unyoA) A = u; if (u.id === p.unyoB) B = u; });
+      if (A && B) {
+        var ia = A.trainIds.indexOf(p.fromTrainId), ib = B.trainIds.indexOf(p.toTrainId);
+        if (ia >= 0 && ib >= 0) {
+          var ta = A.trainIds.slice(ia), tb = B.trainIds.slice(ib);
+          A.trainIds = A.trainIds.slice(0, ia).concat(tb);
+          B.trainIds = B.trainIds.slice(0, ib).concat(ta);
+        }
+      }
+    }
+    if (countConflicts(d) > before) d = DiaCalc.resolveConflicts(d, { turnaround: turn }).dia;
+    return d;
+  };
+
   if (typeof window !== "undefined") window.DiaCalc = DiaCalc;
   if (typeof module !== "undefined" && module.exports) module.exports = DiaCalc;
 })();
+
