@@ -11,6 +11,8 @@
   // "21:03:00" / "24:10" -> 秒。読めなければ null
   DiaCalc.parseTime = function (s) {
     if (typeof s !== "string") return null;
+    // 全角の数字・コロン (日本語入力のまま打ったとき) も読めるようにする
+    s = s.replace(/[０-９]/g, function (c) { return String.fromCharCode(c.charCodeAt(0) - 0xFEE0); }).replace(/[：∶]/g, ":").replace(/[　​﻿]/g, " ");
     var m = /^\s*(\d{1,2}):(\d{2})(?::(\d{2}))?\s*$/.exec(s);
     if (!m) return null;
     var h = +m[1], mi = +m[2], se = m[3] ? +m[3] : 0;
