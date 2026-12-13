@@ -636,9 +636,18 @@
         var via = d.via && d.via !== d.id ? DiaCalc.getLine(d.via) : null;
         var jn = via ? junctionOf(line, via) : null;
         if (!jn) via = null;
-        var pat = (d.pattern || []).filter(function (t) { return line.types[t] && (!via || via.types[t]); });
+        // 直通先にない種別 (空港線の急行など) は、直通先では普通で走る
+        var pat = (d.pattern || []).filter(function (t) { return line.types[t]; });
         return { id: d.id, line: line, via: via, jn: jn, share: d.share > 0 ? Math.floor(d.share) : 0, pattern: pat.length ? pat : ["普通"] };
       });
+    // 2つの路線がおたがいに直通 (同じ道を走る) なら、1つにまとめて等間隔にする
+    defs = defs.filter(function (d) {
+      if (!d.via) return true;
+      var other = defs.filter(function (x) { return x !== d && x.line === d.via && x.via === d.line; })[0];
+      if (!other || defs.indexOf(other) > defs.indexOf(d)) return true;
+      if (d.share > 0 || other.share > 0) other.share = (other.share || 0) + (d.share || 0);
+      return false;
+    });
     var people = Math.max(1, Math.floor(params.people) || defs.length);
     // 2つの路線がつながる駅 (片方の端の駅)
     function junctionOf(a, b) {
@@ -734,7 +743,8 @@
       var C = 2 * avg + 2 * turn;
       var units = [], j, half = C / 2, lastDep = {}, minGap = 0.6 * C / Math.max(1, k);
       function placeAt(phi) { return { at: phi < half ? 0 : 1, next: start + (phi < half ? phi : phi - half) }; }
-      if (!d.via) {
+      var others0 = d.via ? depsOfTrains(trains).filter(function (o) { return o.line === d.via.id; }) : [];
+      if (!others0.length) {
         for (j = 0; j < k; j++) {
           var p0 = placeAt(j * C / k);
           units.push({ at: p0.at, next: p0.next, ids: [], name: d.id + (j + 1) });
@@ -761,7 +771,7 @@
         var type = d.pattern[cnt % d.pattern.length]; cnt++;
         var dir = u.at === 0 ? "down" : "up";
         // 同じ向きの前の列車と近すぎるときは、少し待ってから出す (速さのちがう種別で運用が固まるのを防ぐ)
-        if (!d.via && k > 1 && lastDep[dir] != null && u.next < lastDep[dir] + minGap) {
+        if (!others0.length && k > 1 && lastDep[dir] != null && u.next < lastDep[dir] + minGap) {
           u.next = lastDep[dir] + minGap;
           if (u.next > end) { u.done = true; continue; }
         }

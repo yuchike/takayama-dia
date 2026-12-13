@@ -480,7 +480,10 @@
       shares[l.id] = ""; pats[l.id] = {}; use[l.id] = true; via[l.id] = false;
       Object.keys(l.types).forEach(function (t) { pats[l.id][t] = t === "普通" || (l.id === "T" && t === "急行"); });
     });
-    return { open: false, start: "21:00:00", end: "22:30:00", people: 6, shares: shares, pats: pats, use: use, via: via, mode: "replace", result: null };
+    // 開始は、いまの日本時間の次の30分きざみ (16:42 → 17:00)。終了はその1時間30分後
+    var nowJ = Math.floor((Date.now() / 1000 + 9 * 3600) % 86400);
+    var st0 = Math.ceil(nowJ / 1800) * 1800 % 86400, en0 = Math.min(st0 + 5400, 86399);
+    return { open: false, start: C.formatTime(st0), end: C.formatTime(en0), people: 6, shares: shares, pats: pats, use: use, via: via, mode: "replace", result: null };
   }
   function autoPanel() {
     var a = auto, resBox = h("div");
@@ -501,7 +504,7 @@
           row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.pats[l.id][t], onchange: function (e) { a.pats[l.id][t] = e.target.checked; } }), " " + t));
         });
         // 空港線は、高山本線と直通するかを選べる
-        if (l.id === "K") row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.via[l.id], onchange: function (e) { a.via[l.id] = e.target.checked; } }), " 高山本線と直通する (京堂でそのまま本線へ)"));
+        if (l.id === "K") row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.via[l.id], onchange: function (e) { a.via[l.id] = e.target.checked; } }), " 高山本線と直通する (どの運用も 桜ヶ丘〜空港整備場 を通しで走る)"));
       }
       box.appendChild(row);
     });
@@ -516,6 +519,8 @@
           var sh = Math.floor(+a.shares[l.id]) || 0;
           lines.push({ id: l.id, share: sh > 0 ? sh : undefined, pattern: pat, via: a.via[l.id] ? "T" : undefined });
         }
+        // 空港線と直通するときは、本線の運用も京堂から空港整備場まで行く
+        if (a.use.K && a.via.K) lines.forEach(function (x) { if (x.id === "T") x.via = "K"; });
         if (C.parseTime(a.start) == null || C.parseTime(a.end) == null || C.parseTime(a.end) <= C.parseTime(a.start)) { toast("開始・終了は 21:00:00 の形で、終了を後にしてください"); return; }
         if (!(a.people >= 1)) { toast("人数を入れてください"); return; }
         var numbering = {};
