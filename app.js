@@ -485,31 +485,79 @@
     var st0 = Math.ceil(nowJ / 1800) * 1800 % 86400, en0 = Math.min(st0 + 5400, 86399);
     return { open: false, start: C.formatTime(st0), end: C.formatTime(en0), people: 6, shares: shares, pats: pats, use: use, via: via, mode: "replace", result: null };
   }
+  // "17:00:00" ⇔ <input type="time"> の "17:00"
+  function hm(t) { var s = C.parseTime(t); return s == null ? "" : C.formatTime(s).slice(0, 5); }
   function autoPanel() {
     var a = auto, resBox = h("div");
-    var box = h("div", { class: "panel" }, h("h2", { text: "自動で作る" }),
-      h("p", { class: "muted", text: "運行の時間と人数から、列車と運用を作ります。ぶつかる所には交換・退避を入れます。" }),
-      h("label", { class: "f" }, "開始", h("input", { class: "time", type: "text", value: a.start, oninput: function (e) { a.start = e.target.value; } })),
-      h("label", { class: "f" }, "終了", h("input", { class: "time", type: "text", value: a.end, oninput: function (e) { a.end = e.target.value; } })),
-      h("label", { class: "f" }, "人数", h("input", { type: "number", min: 1, max: 60, value: a.people, style: "width:5em", oninput: function (e) { a.people = +e.target.value; } })));
+    var stS = C.parseTime(a.start), enS = C.parseTime(a.end), durMin = stS != null && enS != null ? Math.round((enS - stS) / 60) : null;
+    function setDur(min) { var s = C.parseTime(a.start); if (s == null) return; a.end = C.formatTime(Math.min(s + min * 60, 86399)); a.result = null; rerender(); }
+    function durText(m) { return m == null || m <= 0 ? "—" : (m >= 60 ? Math.floor(m / 60) + "時間" : "") + (m % 60 ? (m % 60) + "分" : ""); }
+    var box = h("div", { class: "panel ag" },
+      h("div", { class: "ag-head" }, h("h2", { text: "自動で作る" }),
+        h("button", { class: "small", type: "button", text: "閉じる", onclick: function () { a.open = false; rerender(); } })),
+      h("p", { class: "muted", text: "時間と人数を決めると、列車と運用を作ります。どの運用も車庫のある京堂から出て、最後は京堂へ帰ります。単線でぶつかる所には交換・退避を入れます。" }));
+
+    // ① いつ・何人で
+    var when = h("div", { class: "ag-sec" }, h("div", { class: "ag-step" }, h("span", { class: "ag-num", text: "1" }), "いつ・何人で"));
+    when.appendChild(h("div", { class: "ag-when" },
+      h("label", { class: "ag-field" }, h("span", { text: "開始" }),
+        h("input", { type: "time", value: hm(a.start), onchange: function (e) {
+          var keep = durMin > 0 ? durMin : 90;
+          if (!e.target.value) return;
+          a.start = e.target.value + ":00"; a.result = null; setDur(keep);
+        } })),
+      h("span", { class: "ag-arrow", text: "→" }),
+      h("label", { class: "ag-field" }, h("span", { text: "終了" }),
+        h("input", { type: "time", value: hm(a.end), onchange: function (e) { if (!e.target.value) return; a.end = e.target.value + ":00"; a.result = null; rerender(); } })),
+      h("div", { class: "ag-dur" }, h("span", { class: "muted", text: "運行" }), h("b", { text: durText(durMin) })),
+      h("label", { class: "ag-field" }, h("span", { text: "人数" }),
+        h("div", { class: "stepper" },
+          h("button", { type: "button", text: "−", onclick: function () { a.people = Math.max(1, (a.people | 0) - 1); a.result = null; rerender(); } }),
+          h("input", { type: "number", min: 1, max: 60, value: a.people, onchange: function (e) { a.people = Math.max(1, Math.min(60, +e.target.value || 1)); a.result = null; rerender(); } }),
+          h("button", { type: "button", text: "＋", onclick: function () { a.people = Math.min(60, (a.people | 0) + 1); a.result = null; rerender(); } })))));
+    when.appendChild(h("div", { class: "ag-quick" },
+      h("button", { type: "button", class: "pill", text: "今から", onclick: function () {
+        var n = Math.floor((Date.now() / 1000 + 9 * 3600) % 86400), s = Math.ceil(n / 1800) * 1800 % 86400;
+        a.start = C.formatTime(s); setDur(durMin > 0 ? durMin : 90);
+      } }),
+      [60, 90, 120, 180].map(function (m) {
+        return h("button", { type: "button", class: "pill" + (durMin === m ? " on" : ""), text: durText(m), onclick: function () { setDur(m); } });
+      })));
+    box.appendChild(when);
+
+    // ② 走らせる路線
+    var linesSec = h("div", { class: "ag-sec" }, h("div", { class: "ag-step" }, h("span", { class: "ag-num", text: "2" }), "走らせる路線"));
+    var grid = h("div", { class: "ag-lines" });
     LINES.lines.forEach(function (l) {
-      var main = l.id === "T";
-      var row = h("div", { class: "row", style: "margin-bottom:8px" + (a.use[l.id] ? "" : ";opacity:.5") },
-        main ? h("b", { text: l.name }) :
-          h("label", null, h("input", { type: "checkbox", checked: !!a.use[l.id], onchange: function (e) { a.use[l.id] = e.target.checked; rerender(); } }), " ", h("b", { text: l.name }), " を走らせる"));
-      if (a.use[l.id]) {
-        row.appendChild(h("label", null, "運用の数(空なら自動) ", h("input", { type: "number", min: 1, max: 60, value: a.shares[l.id], style: "width:5em", oninput: function (e) { a.shares[l.id] = e.target.value; } })));
-        row.appendChild(h("span", { class: "muted", text: "種別:" }));
+      var main = l.id === "T", on = !!a.use[l.id];
+      var card = h("div", { class: "ag-line" + (on ? "" : " off"), style: "--lc:" + l.color });
+      card.appendChild(h("div", { class: "ag-line-top" },
+        h("span", { class: "ag-line-name", text: l.name }),
+        h("span", { class: "muted ag-line-st", text: l.st[0] + " 〜 " + l.st[l.st.length - 1] }),
+        main ? h("span", { class: "ag-always", text: "いつも走る" }) :
+          h("label", { class: "switch" }, h("input", { type: "checkbox", checked: on, onchange: function (e) { a.use[l.id] = e.target.checked; a.result = null; rerender(); } }), h("span", { class: "sw" }))));
+      if (on) {
+        var types = h("div", { class: "ag-types" });
         Object.keys(l.types).forEach(function (t) {
-          row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.pats[l.id][t], onchange: function (e) { a.pats[l.id][t] = e.target.checked; } }), " " + t));
+          var sel = !!a.pats[l.id][t];
+          types.appendChild(h("button", { type: "button", class: "tchip" + (sel ? " on" : ""), style: "--tc:" + (LINES.types[t] || "#888"), text: t,
+            onclick: function () { a.pats[l.id][t] = !sel; a.result = null; rerender(); } }));
         });
+        card.appendChild(types);
+        card.appendChild(h("label", { class: "ag-share" }, "運用の数",
+          h("input", { type: "number", min: 1, max: 60, placeholder: "自動", value: a.shares[l.id], onchange: function (e) { a.shares[l.id] = e.target.value; a.result = null; } })));
         // 空港線は、高山本線と直通するかを選べる
-        if (l.id === "K") row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.via[l.id], onchange: function (e) { a.via[l.id] = e.target.checked; } }), " 高山本線と直通する (どの運用も 桜ヶ丘〜空港整備場 を通しで走る)"));
-      }
-      box.appendChild(row);
+        if (l.id === "K") card.appendChild(h("label", { class: "ag-via" },
+          h("span", { class: "switch" }, h("input", { type: "checkbox", checked: !!a.via[l.id], onchange: function (e) { a.via[l.id] = e.target.checked; a.result = null; rerender(); } }), h("span", { class: "sw" })),
+          h("span", null, h("b", { text: "高山本線と直通" }), h("br"), h("span", { class: "muted", text: a.via[l.id] ? "どの運用も 桜ヶ丘〜空港整備場 を通しで走ります" : "空港線の中だけを往復します" }))));
+      } else card.appendChild(h("p", { class: "muted", style: "margin:6px 0 0", text: "走らせません" }));
+      grid.appendChild(card);
     });
-    box.appendChild(h("div", { class: "row" },
-      h("button", { class: "primary", type: "button", text: "プレビューを作る", onclick: function () {
+    linesSec.appendChild(grid);
+    box.appendChild(linesSec);
+
+    box.appendChild(h("div", { class: "ag-go" },
+      h("button", { class: "primary big", type: "button", text: a.result ? "もう一度作る" : "プレビューを作る", onclick: function () {
         var lines = [], i, any = false;
         for (i = 0; i < LINES.lines.length; i++) {
           var l = LINES.lines[i];
@@ -521,7 +569,8 @@
         }
         // 空港線と直通するときは、本線の運用も京堂から空港整備場まで行く
         if (a.use.K && a.via.K) lines.forEach(function (x) { if (x.id === "T") x.via = "K"; });
-        if (C.parseTime(a.start) == null || C.parseTime(a.end) == null || C.parseTime(a.end) <= C.parseTime(a.start)) { toast("開始・終了は 21:00:00 の形で、終了を後にしてください"); return; }
+        if (C.parseTime(a.start) == null || C.parseTime(a.end) == null) { toast("開始と終了の時刻を入れてください"); return; }
+        if (C.parseTime(a.end) <= C.parseTime(a.start)) { toast("終了は開始より後にしてください (日をまたぐダイヤは作れません)"); return; }
         if (!(a.people >= 1)) { toast("人数を入れてください"); return; }
         var numbering = {};
         lines.forEach(function (l, k) { var b = ({ T: 101, A: 201, K: 301 })[l.id] || (k + 1) * 100 + 1; numbering[l.id] = { down: b, up: b + 1, step: 2 }; });
@@ -529,10 +578,14 @@
         catch (e) { a.result = null; toast("作れませんでした"); }
         rerender();
       } }),
-      h("button", { type: "button", text: "閉じる", onclick: function () { a.open = false; rerender(); } })));
+      h("span", { class: "muted", text: (hm(a.start) || "—") + " 〜 " + (hm(a.end) || "—") + " ・ " + a.people + "人" })));
     if (a.result) {
       var s = a.result.summary;
-      box.appendChild(h("h3", { text: "プレビュー" }));
+      box.appendChild(h("div", { class: "ag-step" }, h("span", { class: "ag-num", text: "3" }), "プレビュー"));
+      box.appendChild(h("div", { class: "ag-stats" },
+        [["運用", s.total.unyo + ""], ["列車", s.total.trains + "本"], ["交換", s.total.exchange + "回"], ["退避", s.total.evade + "回"]].map(function (x) {
+          return h("div", { class: "ag-stat" }, h("span", { class: "muted", text: x[0] }), h("b", { text: x[1] }));
+        })));
       box.appendChild(h("div", { class: "table-wrap" }, h("table", { class: "t" },
         h("tr", null, ["路線", "運用", "列車", "間隔(分)", "交換", "退避"].map(function (x) { return h("th", { text: x }); })),
         s.lines.map(function (x) {
@@ -541,10 +594,11 @@
         h("tr", null, h("td", { text: "合計" }), h("td", { text: s.total.unyo + "" }), h("td", { text: s.total.trains + "本" }), h("td", { text: "" }), h("td", { text: s.total.exchange + "回" }), h("td", { text: s.total.evade + "回" })))));
       if (a.result.unresolved.length) box.appendChild(h("div", { class: "notice warn" }, h("b", { text: "直しきれなかった所があります" }),
         h("ul", null, a.result.unresolved.slice(0, 8).map(function (u) { return h("li", { text: u.message }); }))));
-      box.appendChild(h("div", { class: "row", style: "margin-bottom:8px" },
-        h("label", null, h("input", { type: "radio", name: "automode", checked: a.mode === "replace", onchange: function () { a.mode = "replace"; } }), " 今の列車と運用を置き換える"),
-        h("label", null, h("input", { type: "radio", name: "automode", checked: a.mode === "append", onchange: function () { a.mode = "append"; } }), " 今のダイヤに足す")));
-      box.appendChild(h("button", { class: "primary", type: "button", text: "このダイヤに入れる", onclick: insertAuto }));
+      box.appendChild(h("div", { class: "ag-insert" },
+        h("div", { class: "seg" },
+          h("button", { type: "button", class: a.mode === "replace" ? "on" : "", text: "今の列車と置き換える", onclick: function () { a.mode = "replace"; rerender(); } }),
+          h("button", { type: "button", class: a.mode === "append" ? "on" : "", text: "今のダイヤに足す", onclick: function () { a.mode = "append"; rerender(); } })),
+        h("button", { class: "primary big", type: "button", text: "このダイヤに入れる", onclick: insertAuto })));
     }
     box.appendChild(resBox);
     return box;

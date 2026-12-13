@@ -711,12 +711,13 @@
     // 直通する運用は、直通先の列車が決まってから置く (直通先の列車の間に入れるため)
     var order = defs.map(function (d, i) { return i; }).sort(function (a, b) { return (defs[a].via ? 1 : 0) - (defs[b].via ? 1 : 0) || a - b; });
     // 1つの運用を (at, next) から走らせたときの、路線ごと・向きごとの始発駅の発車時刻
-    function simDeps(runs, pattern, at, next) {
+    function simDeps(runs, pattern, at, next, skip) {
       var out = [], n = 0;
       while (next <= end && n < 200) {
-        var built = buildRun(runs[at], pattern[n % pattern.length], next);
+        var rr0 = runs[at].slice(n === 0 ? (skip || 0) : 0);
+        var built = buildRun(rr0, pattern[n % pattern.length], next);
         if (!built) break;
-        runs[at].forEach(function (sg, si) { out.push({ line: sg.line.id, dir: sg.dir, t: DiaCalc.parseTime(built[si][0][2]) }); });
+        rr0.forEach(function (sg, si) { out.push({ line: sg.line.id, dir: sg.dir, t: DiaCalc.parseTime(built[si][0][2]) }); });
         var ls = built[built.length - 1];
         next = DiaCalc.parseTime(ls[ls.length - 1][1]) + turn; at = 1 - at; n++;
       }
@@ -746,7 +747,28 @@
       var units = [], j, half = C / 2, lastDep = {}, minGap = 0.6 * C / Math.max(1, k);
       function placeAt(phi) { return { at: phi < half ? 0 : 1, next: start + (phi < half ? phi : phi - half) }; }
       var others0 = d.via ? depsOfTrains(trains).filter(function (o) { return o.line === d.via.id; }) : [];
-      if (!others0.length) {
+      // 車庫 (京堂) から出る: 最初の列車は車庫の駅から出す。[{at, skip}] = runs[at] の skip 番目の区間が車庫の駅から始まる
+      var depot = (LINES.depot || {}).station, dOpts = [];
+      [0, 1].forEach(function (a) { runs[a].forEach(function (sg, si) { if (sg.from === depot) dOpts.push({ at: a, skip: si }); }); });
+      if (dOpts.length && !others0.length) {
+        // 車庫から 1周の時間を運用の数で割った間隔で、順に出ていく
+        for (j = 0; j < k; j++) units.push({ at: dOpts[0].at, skip: dOpts[0].skip, next: start + Math.round(j * C / k), ids: [], name: d.id + (j + 1) });
+      } else if (dOpts.length) {
+        // 直通: すでにある列車 (本線の運用など) となるべく重ならない時刻と向きを探す (車庫から出る)
+        var othersD = depsOfTrains(trains);
+        for (j = 0; j < k; j++) {
+          var bestD = null, bestSD = -1;
+          dOpts.forEach(function (op) {
+            for (var off = 0; off < C; off += 30) {
+              var mineD = simDeps(runs, d.pattern, op.at, start + off, op.skip);
+              var scD = spreadScore(mineD, othersD);
+              if (scD > bestSD) { bestSD = scD; bestD = { op: op, off: off, mine: mineD }; }
+            }
+          });
+          units.push({ at: bestD.op.at, skip: bestD.op.skip, next: start + bestD.off, ids: [], name: d.id + (j + 1) });
+          othersD = othersD.concat(bestD.mine);
+        }
+      } else if (!others0.length) {
         for (j = 0; j < k; j++) {
           var p0 = placeAt(j * C / k);
           units.push({ at: p0.at, next: p0.next, ids: [], name: d.id + (j + 1) });
@@ -778,20 +800,34 @@
           if (u.next > end) { u.done = true; continue; }
         }
         lastDep[dir] = u.next;
-        var run = runs[u.at], built = buildRun(run, type, u.next);
+        var run = runs[u.at].slice(u.skip || 0), built = buildRun(run, type, u.next);
+        u.skip = 0;
         if (!built) break;
+        pushRun(u, run, built, type, dir);
+      }
+      function pushRun(u, run, built, type, dir) {
         var num = String(no[dir]), lastStops = null;
         run.forEach(function (sg, si) {
           var tr = { id: rnd("t"), no: num, line: sg.line.id, type: stopTypeOf(sg.line, type), dir: sg.dir, stops: built[si], note: "" };
           trains.push(tr); u.ids.push(tr.id);
           lastStops = built[si];
         });
-        no[dir] += step; nTr++;
+        no[dir] += step; nTr += run.length;
         u.next = DiaCalc.parseTime(lastStops[lastStops.length - 1][1]) + turn;
         u.at = 1 - u.at;
+        u.lastSt = lastStops[lastStops.length - 1][0];
       }
+      // 終わりは車庫 (京堂) へ帰す: 最後の列車が車庫の駅で終わらない運用は、車庫の駅まで1本足す
+      if (dOpts.length) units.forEach(function (u) {
+        if (!u.ids.length || u.lastSt === depot) return;
+        var run0 = runs[u.at], cut = -1;
+        run0.forEach(function (sg, si) { if (cut < 0 && sg.to === depot) cut = si; });
+        if (cut < 0) return;
+        var run1 = run0.slice(0, cut + 1), b1 = buildRun(run1, "普通", u.next);
+        if (b1) pushRun(u, run1, b1, "普通", u.at === 0 ? "down" : "up");
+      });
       units.forEach(function (x) { unyo.push({ id: rnd("u"), name: x.name, trainIds: x.ids, crew: [] }); });
-      info.push({ id: d.id, name: line.name, unyo: k, trains: nTr, intervalMin: Math.round(C / k / 60 * 10) / 10 });
+      info.push({ id: d.id, name: d.via ? line.name + "・" + d.via.name + " 直通" : line.name, unyo: k, trains: nTr, intervalMin: Math.round(C / k / 60 * 10) / 10 });
     });
     var rr = DiaCalc.resolveConflicts({ trains: trains, unyo: unyo }, { turnaround: turn });
     var perLine = info.map(function (x) {
