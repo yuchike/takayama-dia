@@ -749,16 +749,22 @@
       var others0 = d.via ? depsOfTrains(trains).filter(function (o) { return o.line === d.via.id; }) : [];
       // 車庫 (京堂) から出る: 最初の列車は車庫の駅から出す。[{at, skip}] = runs[at] の skip 番目の区間が車庫の駅から始まる
       var depot = (LINES.depot || {}).station, dOpts = [];
-      // 車庫の駅を通らない路線 (足洗線) は、車庫のある路線と分かれる駅 (高山) を車庫の代わりにする
-      if (!runs[0].concat(runs[1]).some(function (sg) { return sg.from === depot || sg.to === depot; })) {
-        var home = LINES.lines.filter(function (l) { return l.st.indexOf(depot) >= 0 && l !== line; })
-          .map(function (l) { return junctionOf(line, l); }).filter(Boolean)[0];
-        if (home) depot = home;
+      // 車庫の駅を通らない路線 (足洗線) は、最初に車庫の路線を 京堂→高山 と走ってから入り、最後は 高山→京堂 と帰る (同じ列車番号のまま直通)
+      var preSeg = null, postSeg = null, jnHome = null;
+      if (depot && !runs[0].concat(runs[1]).some(function (sg) { return sg.from === depot || sg.to === depot; })) {
+        var homeL = LINES.lines.filter(function (l) { return l !== line && l.st.indexOf(depot) >= 0 && junctionOf(line, l); })[0];
+        if (homeL) {
+          jnHome = junctionOf(line, homeL);
+          var dirTo = homeL.st.indexOf(depot) < homeL.st.indexOf(jnHome) ? "down" : "up";
+          preSeg = { line: homeL, dir: dirTo, from: depot, to: jnHome };
+          postSeg = { line: homeL, dir: dirTo === "down" ? "up" : "down", from: jnHome, to: depot };
+          [0, 1].forEach(function (a) { if (runs[a][0].from === jnHome) dOpts.push({ at: a, skip: 0, pre: true }); });
+        }
       }
       [0, 1].forEach(function (a) { runs[a].forEach(function (sg, si) { if (sg.from === depot) dOpts.push({ at: a, skip: si }); }); });
       if (dOpts.length && !others0.length) {
         // 車庫から 1周の時間を運用の数で割った間隔で、順に出ていく
-        for (j = 0; j < k; j++) units.push({ at: dOpts[0].at, skip: dOpts[0].skip, next: start + Math.round(j * C / k), ids: [], name: d.id + (j + 1) });
+        for (j = 0; j < k; j++) units.push({ at: dOpts[0].at, skip: dOpts[0].skip, pre: !!dOpts[0].pre, next: start + Math.round(j * C / k), ids: [], name: d.id + (j + 1) });
       } else if (dOpts.length) {
         // 直通: すでにある列車 (本線の運用など) となるべく重ならない時刻と向きを探す (車庫から出る)
         var othersD = depsOfTrains(trains);
@@ -771,7 +777,7 @@
               if (scD > bestSD) { bestSD = scD; bestD = { op: op, off: off, mine: mineD }; }
             }
           });
-          units.push({ at: bestD.op.at, skip: bestD.op.skip, next: start + bestD.off, ids: [], name: d.id + (j + 1) });
+          units.push({ at: bestD.op.at, skip: bestD.op.skip, pre: !!bestD.op.pre, next: start + bestD.off, ids: [], name: d.id + (j + 1) });
           othersD = othersD.concat(bestD.mine);
         }
       } else if (!others0.length) {
@@ -806,8 +812,10 @@
           if (u.next > end) { u.done = true; continue; }
         }
         lastDep[dir] = u.next;
-        var run = runs[u.at].slice(u.skip || 0), built = buildRun(run, type, u.next);
-        u.skip = 0;
+        var run = runs[u.at].slice(u.skip || 0);
+        if (u.pre && preSeg) run = [preSeg].concat(run);
+        var built = buildRun(run, type, u.next);
+        u.skip = 0; u.pre = false;
         if (!built) break;
         pushRun(u, run, built, type, dir);
       }
@@ -826,6 +834,12 @@
       // 終わりは車庫 (京堂) へ帰す: 最後の列車が車庫の駅で終わらない運用は、車庫の駅まで1本足す
       if (dOpts.length) units.forEach(function (u) {
         if (!u.ids.length || u.lastSt === depot) return;
+        if (postSeg) {
+          // 足洗線など: 分かれる駅 (高山) まで戻ってから、本線で京堂へ
+          var runP = (u.lastSt === jnHome ? [] : runs[u.at]).concat([postSeg]), bP = buildRun(runP, "普通", u.next);
+          if (bP) pushRun(u, runP, bP, "普通", u.at === 0 ? "down" : "up");
+          return;
+        }
         var run0 = runs[u.at], cut = -1;
         run0.forEach(function (sg, si) { if (cut < 0 && sg.to === depot) cut = si; });
         if (cut < 0) return;

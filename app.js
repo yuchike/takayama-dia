@@ -546,10 +546,14 @@
         card.appendChild(types);
         card.appendChild(h("label", { class: "ag-share" }, "運用の数",
           h("input", { type: "number", min: 1, max: 60, placeholder: "自動", value: a.shares[l.id], onchange: function (e) { a.shares[l.id] = e.target.value; a.result = null; } })));
-        // 空港線は、高山本線と直通するかを選べる
-        if (l.id === "K") card.appendChild(h("label", { class: "ag-via" },
+        // 足洗線・空港線は、高山本線と直通するかを選べる
+        var viaText = {
+          K: ["どの運用も 桜ヶ丘〜空港整備場 を通しで走ります", "空港線の中だけを往復します"],
+          A: ["どの運用も 京堂〜足洗 を通しで走ります", "足洗線の中を往復します (最初と最後は 京堂〜高山 を本線で行き来)"]
+        }[l.id];
+        if (!main && viaText) card.appendChild(h("label", { class: "ag-via" },
           h("span", { class: "switch" }, h("input", { type: "checkbox", checked: !!a.via[l.id], onchange: function (e) { a.via[l.id] = e.target.checked; a.result = null; rerender(); } }), h("span", { class: "sw" })),
-          h("span", null, h("b", { text: "高山本線と直通" }), h("br"), h("span", { class: "muted", text: a.via[l.id] ? "どの運用も 桜ヶ丘〜空港整備場 を通しで走ります" : "空港線の中だけを往復します" }))));
+          h("span", null, h("b", { text: "高山本線と直通" }), h("br"), h("span", { class: "muted", text: viaText[a.via[l.id] ? 0 : 1] }))));
       } else card.appendChild(h("p", { class: "muted", style: "margin:6px 0 0", text: "走らせません" }));
       grid.appendChild(card);
     });
