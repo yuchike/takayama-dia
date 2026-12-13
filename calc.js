@@ -697,25 +697,75 @@
       }
     }
     var numbering = params.numbering || {}, trains = [], unyo = [], info = [];
-    defs.forEach(function (d, di) {
+    // 直通する運用は、直通先の列車が決まってから置く (直通先の列車の間に入れるため)
+    var order = defs.map(function (d, i) { return i; }).sort(function (a, b) { return (defs[a].via ? 1 : 0) - (defs[b].via ? 1 : 0) || a - b; });
+    // 1つの運用を (at, next) から走らせたときの、路線ごと・向きごとの始発駅の発車時刻
+    function simDeps(runs, pattern, at, next) {
+      var out = [], n = 0;
+      while (next <= end && n < 200) {
+        var built = buildRun(runs[at], pattern[n % pattern.length], next);
+        if (!built) break;
+        runs[at].forEach(function (sg, si) { out.push({ line: sg.line.id, dir: sg.dir, t: DiaCalc.parseTime(built[si][0][2]) }); });
+        var ls = built[built.length - 1];
+        next = DiaCalc.parseTime(ls[ls.length - 1][1]) + turn; at = 1 - at; n++;
+      }
+      return out;
+    }
+    function depsOfTrains(list) {
+      return list.map(function (t) { return { line: t.line, dir: t.dir, t: DiaCalc.parseTime(t.stops[0][2]) }; });
+    }
+    // いちばん近い同じ向きの列車との間 (の最小) が大きいほど良い
+    function spreadScore(mine, others) {
+      var worst = Infinity, sum = 0;
+      mine.forEach(function (m) {
+        var best = Infinity;
+        others.forEach(function (o) { if (o.line === m.line && o.dir === m.dir) best = Math.min(best, Math.abs(o.t - m.t)); });
+        if (best < Infinity) { worst = Math.min(worst, best); sum += Math.min(best, 1800); }
+      });
+      return worst === Infinity ? 0 : worst * 1000 + sum;
+    }
+    order.forEach(function (di) {
+      var d = defs[di];
       var line = d.line, k = d.share, runs = runsOf(d);
       var base = ({ T: 101, A: 201, K: 301 })[d.id] || (di + 1) * 100 + 1;
       var nb = numbering[d.id] || {}, step = nb.step || 2;
       var no = { down: nb.down != null ? +nb.down : base, up: nb.up != null ? +nb.up : base + 1 };
       var avg = d.pattern.reduce(function (a, t) { return a + fullRun(d, t); }, 0) / d.pattern.length;
       var C = 2 * avg + 2 * turn;
-      var units = [], j;
-      for (j = 0; j < k; j++) {
-        var phi = j * C / k, half = C / 2;
-        units.push({ at: phi < half ? 0 : 1, next: start + (phi < half ? phi : phi - half), ids: [], name: d.id + (j + 1) });
+      var units = [], j, half = C / 2, lastDep = {}, minGap = 0.6 * C / Math.max(1, k);
+      function placeAt(phi) { return { at: phi < half ? 0 : 1, next: start + (phi < half ? phi : phi - half) }; }
+      if (!d.via) {
+        for (j = 0; j < k; j++) {
+          var p0 = placeAt(j * C / k);
+          units.push({ at: p0.at, next: p0.next, ids: [], name: d.id + (j + 1) });
+        }
+      } else {
+        // 直通: すでにある列車 (本線の運用など) となるべく同じ時間に重ならない所を探す
+        var others = depsOfTrains(trains);
+        for (j = 0; j < k; j++) {
+          var bestP = null, bestS = -1, phi;
+          for (phi = 0; phi < C; phi += 30) {
+            var p = placeAt(phi), mine = simDeps(runs, d.pattern, p.at, p.next);
+            var sc = spreadScore(mine, others);
+            if (sc > bestS) { bestS = sc; bestP = { p: p, mine: mine }; }
+          }
+          units.push({ at: bestP.p.at, next: bestP.p.next, ids: [], name: d.id + (j + 1) });
+          others = others.concat(bestP.mine);
+        }
       }
       var cnt = 0, nTr = 0;
       for (;;) {
         var u = null;
-        units.forEach(function (x) { if (x.next <= end && (!u || x.next < u.next)) u = x; });
+        units.forEach(function (x) { if (!x.done && x.next <= end && (!u || x.next < u.next)) u = x; });
         if (!u) break;
         var type = d.pattern[cnt % d.pattern.length]; cnt++;
         var dir = u.at === 0 ? "down" : "up";
+        // 同じ向きの前の列車と近すぎるときは、少し待ってから出す (速さのちがう種別で運用が固まるのを防ぐ)
+        if (!d.via && k > 1 && lastDep[dir] != null && u.next < lastDep[dir] + minGap) {
+          u.next = lastDep[dir] + minGap;
+          if (u.next > end) { u.done = true; continue; }
+        }
+        lastDep[dir] = u.next;
         var run = runs[u.at], built = buildRun(run, type, u.next);
         if (!built) break;
         var num = String(no[dir]), lastStops = null;
