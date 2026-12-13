@@ -218,3 +218,43 @@ table.sc-tbl { width: 100%; border-collapse: collapse; table-layout: fixed; font
 .plan-list li { margin-bottom: 8px; }
 .plan-log { font-size: .9rem; color: var(--sub); }
 
+
+/* ===== 駅の時刻表 (公開) ===== */
+body.tt-page { background: var(--bg); }
+.tt-main { max-width: 900px; margin: 0 auto; padding: 14px 12px 40px; }
+.tt-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px; margin-bottom: 12px; }
+.tt-head h1 { font-size: 1.35rem; margin: 0; }
+.tt-sub { color: var(--sub); font-size: .92rem; }
+.tt-pick { background: var(--panel); border: 1px solid var(--line-soft); border-radius: 12px; padding: 10px 14px 12px; margin-bottom: 14px; box-shadow: var(--shadow); }
+.tt-pl { font-size: .8rem; color: var(--sub); margin: 6px 0 4px; }
+.tt-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.tt-chip { padding: 4px 12px; border-radius: 99px; font-size: .92rem; border-color: var(--line); color: var(--text); }
+.tt-chip.on { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.tt-station { font-size: 1.15rem; margin: 6px 0 10px; }
+.tt-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 14px; align-items: start; }
+.tt-dir { background: var(--panel); border: 1px solid var(--line-soft); border-radius: 12px; padding: 10px 12px 12px; box-shadow: var(--shadow); min-width: 0; }
+.tt-dirh { font-size: 1rem; margin: 0 0 8px; padding-bottom: 6px; border-bottom: 2px solid var(--accent); }
+.tt-tbl { width: 100%; border-collapse: collapse; }
+.tt-tbl th, .tt-tbl td { border-bottom: 1px solid var(--line-soft); padding: 5px 4px; text-align: left; vertical-align: top; }
+.tt-tbl th.tt-hh { width: 2.6em; text-align: center; font-weight: 700; font-variant-numeric: tabular-nums; background: var(--chip); }
+.tt-tbl th.tt-hd { font-size: .78rem; color: var(--sub); font-weight: 400; }
+.tt-nowrow th.tt-hh { background: var(--hl); }
+.tt-mins { line-height: 1.9; }
+.tt-m { display: inline-flex; align-items: flex-start; margin: 0 7px 0 0; padding: 0 3px; border-radius: 4px; font-variant-numeric: tabular-nums; border: 2px solid transparent; }
+.tt-mm { font-size: 1.05rem; }
+.tt-sp .tt-mm { font-weight: 700; }
+.tt-ltd .tt-mm { text-decoration: underline; text-underline-offset: 3px; }
+.tt-dest { font-size: .62rem; color: var(--sub); margin-left: 1px; line-height: 1.2; }
+.tt-m.tt-next { background: var(--hl); border-color: var(--focus); }
+.tt-nextinfo { margin: 10px 0 0; font-size: .92rem; }
+.tt-empty { margin: 4px 0; }
+.tt-term, .tt-foot { font-size: .85rem; margin: 10px 2px 0; }
+.tt-legend { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; margin-top: 14px; padding: 8px 12px; background: var(--panel); border: 1px solid var(--line-soft); border-radius: 10px; font-size: .88rem; }
+.tt-lt { font-weight: 700; }
+.tt-li .tt-m { margin-right: 2px; }
+.tt-dl { color: var(--sub); }
+.tt-toplink { color: inherit; font-size: .88rem; text-decoration: underline; opacity: .9; }
+@media (max-width: 640px) {
+  .tt-grid { grid-template-columns: 1fr; }
+  .tt-main { padding: 10px 8px 32px; }
+}

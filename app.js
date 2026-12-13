@@ -346,6 +346,42 @@
     setTimeout(updatePreview, 0);
     return h("div", null, el);
   }
+  // ---------- 直通運転 ----------
+  // 同じ列車番号で、終点の駅から別の路線へ続く列車 (足洗線・空港線との直通)
+  function lastSt(t) { return t.stops[t.stops.length - 1][0]; }
+  function isThroughPair(a, b) {
+    return a.line !== b.line && a.no === b.no && lastSt(a) === b.stops[0][0];
+  }
+  function throughNext(t) {
+    return state.dia.trains.filter(function (x) { return isThroughPair(t, x); })[0] || null;
+  }
+  function throughOptions(t) {
+    var L = lastSt(t), out = [];
+    LINES.lines.forEach(function (ln) {
+      if (ln.id === t.line) return;
+      var i = ln.st.indexOf(L);
+      if (i < 0) return;
+      var type = ln.types[t.type] ? t.type : "普通";
+      if (i < ln.st.length - 1) out.push({ line: ln.id, dir: "down", to: ln.st[ln.st.length - 1], type: type, label: ln.name + "へ直通 (" + ln.st[ln.st.length - 1] + "行)" });
+      if (i > 0) out.push({ line: ln.id, dir: "up", to: ln.st[0], type: type, label: ln.name + "へ直通 (" + ln.st[0] + "行)" });
+    });
+    return out;
+  }
+  function addThrough(t, o) {
+    var last = t.stops[t.stops.length - 1];
+    var arr = C.parseTime(last[1] || last[2]);
+    if (arr == null) { toast("終点の着時刻がありません"); return; }
+    var stops = C.computeStops(o.line, o.type, o.dir, lastSt(t), o.to, arr + LINES.dwell);
+    if (!stops) { toast("この直通は作れませんでした"); return; }
+    var nt = { id: "t_" + Math.random().toString(36).slice(2, 12), no: t.no, line: o.line, type: o.type, dir: o.dir, stops: stops, note: t.note || "" };
+    state.dia.trains.push(nt);
+    // 同じ運用の、この列車のすぐ後ろに入れる
+    state.dia.unyo.forEach(function (u) {
+      var k = u.trainIds.indexOf(t.id);
+      if (k >= 0) u.trainIds.splice(k + 1, 0, nt.id);
+    });
+    markDirty(); toast("直通の列車を足しました (" + o.to + "行)"); rerender();
+  }
   // 読み取り用の時刻表
   function stopsTable(t, compact) {
     var hasNote = t.stops.some(function (s) { return s[3]; });
@@ -364,8 +400,11 @@
     panel.appendChild(h("h2", null, "列車 " + t.no + " を直す ", typeChip(t.type)));
     panel.appendChild(h("label", { class: "f" }, "列車番号", h("input", { type: "text", value: t.no, size: 8, onchange: function (e) {
       var v = e.target.value.trim();
-      if (!v || state.dia.trains.some(function (x) { return x !== t && x.no === v; })) { toast("番号が空か、もうあります"); e.target.value = t.no; return; }
-      t.no = v; markDirty(); rerender();
+      if (!v || state.dia.trains.some(function (x) { return x !== t && x.no === v && !isThroughPair(t, x) && !isThroughPair(x, t); })) { toast("番号が空か、もうあります"); e.target.value = t.no; return; }
+      // 直通している列車も同じ番号に
+      var nx = throughNext(t);
+      t.no = v; if (nx) nx.no = v;
+      markDirty(); rerender();
     } })));
     panel.appendChild(h("label", { class: "f" }, "メモ", h("input", { type: "text", value: t.note || "", size: 30, onchange: function (e) { t.note = e.target.value; markDirty(); } })));
     panel.appendChild(h("div", { class: "row", style: "margin-bottom:8px" },
@@ -393,14 +432,33 @@
       var noteCell = h("td", null, h("input", { type: "text", class: "notein", maxlength: 30, size: 10, value: s[3] || "", placeholder: "京急・交代・待避など", onchange: function (e) {
         var v = e.target.value.trim().slice(0, 30);
         e.target.value = v;
-        if (v) s[3] = v; else if (s.length > 3) s.length = 3;
+        if (v) s[3] = v; else if (s[4]) s[3] = ""; else if (s.length > 3) s.length = 3;
         markDirty();
       } }));
-      return h("tr", { class: pass ? "pass" : "" }, h("td", { text: s[0] }), arrCell, depCell, dwellCell, noteCell);
+      // 着く番線 (ゲームの自動進路がこの番線に分岐を切り替える)。空 = ゲームにおまかせ
+      var nTr = LINES.tracks[s[0]] || 0;
+      var trSel = h("select", { onchange: function (e) {
+        var v = e.target.value;
+        if (v) { if (s[3] == null) s[3] = ""; s[4] = v; }
+        else if (s.length > 4) { s.length = 4; if (!s[3]) s.length = 3; }
+        markDirty();
+      } }, h("option", { value: "", text: "おまかせ" }));
+      for (var k = 1; k <= nTr; k++) trSel.appendChild(h("option", { value: String(k), text: k + "番", selected: s[4] === String(k) }));
+      var trackCell = h("td", null, nTr >= 2 ? trSel : h("span", { class: "muted", text: nTr === 1 ? "1番" : "—" }));
+      return h("tr", { class: pass ? "pass" : "" }, h("td", { text: s[0] }), arrCell, depCell, dwellCell, trackCell, noteCell);
     });
     panel.appendChild(h("div", { class: "table-wrap" }, h("table", { class: "t" },
-      h("tr", null, ["駅", "着", "発 / 通過", "停車時間", "備考"].map(function (x) { return h("th", { text: x }); })), rows)));
+      h("tr", null, ["駅", "着", "発 / 通過", "停車時間", "番線", "備考"].map(function (x) { return h("th", { text: x }); })), rows)));
     panel.appendChild(h("p", { class: "muted", text: dirLabel(line, t.dir) + "。着や発を直すと、上のチェックしだいで後ろの駅もずれます。停車時間を変えると、その駅の発と後ろがずれます。" }));
+    // 直通運転: 終点から別の路線へ、同じ列車番号のまま続ける
+    var thr = throughOptions(t);
+    var thrNext = throughNext(t);
+    if (thrNext) panel.appendChild(h("p", { class: "muted", text: "この列車は " + thrNext.stops[0][0] + " から " + C.getLine(thrNext.line).name + " へ直通します (" + thrNext.stops[thrNext.stops.length - 1][0] + "行)。" }));
+    else if (thr.length) panel.appendChild(h("div", { class: "row", style: "margin:6px 0" },
+      h("span", { class: "muted", text: "直通運転: " }),
+      thr.map(function (o) {
+        return h("button", { type: "button", text: o.label, onclick: function () { addThrough(t, o); } });
+      })));
     panel.appendChild(h("div", { class: "row" },
       h("button", { type: "button", text: "ダイヤグラムで見る", onclick: function () { state.graph.line = t.line; state.graph.sel = t.id; setTab("graph"); } }),
       h("button", { type: "button", text: "閉じる", onclick: function () { state.editId = null; rerender(); } }),

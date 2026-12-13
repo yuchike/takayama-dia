@@ -93,6 +93,13 @@
     var q = "", qi = path.indexOf("?");
     if (qi >= 0) { q = decodeURIComponent(path.slice(qi + 1).replace(/^q=/, "")); path = path.slice(0, qi); }
     var parts = path.split("/");
+    if (path === "public/timetable") {
+      var pd = find(activeId);
+      if (!pd) return json(200, { ok: true, active: null });
+      return json(200, { ok: true, active: { name: pd.name, date: pd.date, trains: pd.trains.map(function (t) {
+        return { no: t.no, line: t.line, type: t.type, dir: t.dir, stops: t.stops.map(function (s) { return [s[0], s[1] || "", s[2] || "", s[4] || ""]; }) };
+      }) } });
+    }
     if (path === "login") return json(200, { ok: true, session: "mock", user: USER });
     if (path === "me") return json(200, { ok: true, user: USER });
     if (path === "dias" && method === "GET") return json(200, { ok: true, dias: dias.map(summary), activeId: activeId });
