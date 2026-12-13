@@ -749,6 +749,12 @@
       var others0 = d.via ? depsOfTrains(trains).filter(function (o) { return o.line === d.via.id; }) : [];
       // 車庫 (京堂) から出る: 最初の列車は車庫の駅から出す。[{at, skip}] = runs[at] の skip 番目の区間が車庫の駅から始まる
       var depot = (LINES.depot || {}).station, dOpts = [];
+      // 車庫の駅を通らない路線 (足洗線) は、車庫のある路線と分かれる駅 (高山) を車庫の代わりにする
+      if (!runs[0].concat(runs[1]).some(function (sg) { return sg.from === depot || sg.to === depot; })) {
+        var home = LINES.lines.filter(function (l) { return l.st.indexOf(depot) >= 0 && l !== line; })
+          .map(function (l) { return junctionOf(line, l); }).filter(Boolean)[0];
+        if (home) depot = home;
+      }
       [0, 1].forEach(function (a) { runs[a].forEach(function (sg, si) { if (sg.from === depot) dOpts.push({ at: a, skip: si }); }); });
       if (dOpts.length && !others0.length) {
         // 車庫から 1周の時間を運用の数で割った間隔で、順に出ていく
