@@ -475,12 +475,12 @@
   // ---------- 自動で作る / 交換・退避を自動で入れる ----------
   var auto = null;
   function newAuto() {
-    var shares = {}, pats = {};
+    var shares = {}, pats = {}, use = {}, via = {};
     LINES.lines.forEach(function (l) {
-      shares[l.id] = ""; pats[l.id] = {};
+      shares[l.id] = ""; pats[l.id] = {}; use[l.id] = true; via[l.id] = false;
       Object.keys(l.types).forEach(function (t) { pats[l.id][t] = t === "普通" || (l.id === "T" && t === "急行"); });
     });
-    return { open: false, start: "21:00:00", end: "22:30:00", people: 6, shares: shares, pats: pats, mode: "replace", result: null };
+    return { open: false, start: "21:00:00", end: "22:30:00", people: 6, shares: shares, pats: pats, use: use, via: via, mode: "replace", result: null };
   }
   function autoPanel() {
     var a = auto, resBox = h("div");
@@ -490,22 +490,31 @@
       h("label", { class: "f" }, "終了", h("input", { class: "time", type: "text", value: a.end, oninput: function (e) { a.end = e.target.value; } })),
       h("label", { class: "f" }, "人数", h("input", { type: "number", min: 1, max: 60, value: a.people, style: "width:5em", oninput: function (e) { a.people = +e.target.value; } })));
     LINES.lines.forEach(function (l) {
-      var row = h("div", { class: "row", style: "margin-bottom:8px" }, h("b", { text: l.name }),
-        h("label", null, "運用の数(空なら自動) ", h("input", { type: "number", min: 1, max: 60, value: a.shares[l.id], style: "width:5em", oninput: function (e) { a.shares[l.id] = e.target.value; } })),
-        h("span", { class: "muted", text: "種別:" }));
-      Object.keys(l.types).forEach(function (t) {
-        row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.pats[l.id][t], onchange: function (e) { a.pats[l.id][t] = e.target.checked; } }), " " + t));
-      });
+      var main = l.id === "T";
+      var row = h("div", { class: "row", style: "margin-bottom:8px" + (a.use[l.id] ? "" : ";opacity:.5") },
+        main ? h("b", { text: l.name }) :
+          h("label", null, h("input", { type: "checkbox", checked: !!a.use[l.id], onchange: function (e) { a.use[l.id] = e.target.checked; rerender(); } }), " ", h("b", { text: l.name }), " を走らせる"));
+      if (a.use[l.id]) {
+        row.appendChild(h("label", null, "運用の数(空なら自動) ", h("input", { type: "number", min: 1, max: 60, value: a.shares[l.id], style: "width:5em", oninput: function (e) { a.shares[l.id] = e.target.value; } })));
+        row.appendChild(h("span", { class: "muted", text: "種別:" }));
+        Object.keys(l.types).forEach(function (t) {
+          row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.pats[l.id][t], onchange: function (e) { a.pats[l.id][t] = e.target.checked; } }), " " + t));
+        });
+        // 空港線は、高山本線と直通するかを選べる
+        if (l.id === "K") row.appendChild(h("label", null, h("input", { type: "checkbox", checked: !!a.via[l.id], onchange: function (e) { a.via[l.id] = e.target.checked; } }), " 高山本線と直通する (京堂でそのまま本線へ)"));
+      }
       box.appendChild(row);
     });
     box.appendChild(h("div", { class: "row" },
       h("button", { class: "primary", type: "button", text: "プレビューを作る", onclick: function () {
         var lines = [], i, any = false;
         for (i = 0; i < LINES.lines.length; i++) {
-          var l = LINES.lines[i], pat = Object.keys(l.types).filter(function (t) { return a.pats[l.id][t]; });
+          var l = LINES.lines[i];
+          if (!a.use[l.id]) continue;
+          var pat = Object.keys(l.types).filter(function (t) { return a.pats[l.id][t]; });
           if (!pat.length) { toast(l.name + " は種別を1つ以上選んでください"); return; }
           var sh = Math.floor(+a.shares[l.id]) || 0;
-          lines.push({ id: l.id, share: sh > 0 ? sh : undefined, pattern: pat });
+          lines.push({ id: l.id, share: sh > 0 ? sh : undefined, pattern: pat, via: a.via[l.id] ? "T" : undefined });
         }
         if (C.parseTime(a.start) == null || C.parseTime(a.end) == null || C.parseTime(a.end) <= C.parseTime(a.start)) { toast("開始・終了は 21:00:00 の形で、終了を後にしてください"); return; }
         if (!(a.people >= 1)) { toast("人数を入れてください"); return; }
