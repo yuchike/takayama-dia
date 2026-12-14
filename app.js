@@ -95,6 +95,12 @@
     window.addEventListener("beforeunload", function (e) { if (state.dirty) { e.preventDefault(); e.returnValue = ""; } });
     document.addEventListener("keydown", function (e) {
       if ((e.ctrlKey || e.metaKey) && e.key === "s") { e.preventDefault(); if (state.dirty) save(); }
+      // 元に戻す / やり直す (文字を打っている欄の中では、その欄のふつうの動きに任せる)
+      var tg = e.target && e.target.tagName;
+      if (tg === "INPUT" || tg === "TEXTAREA" || tg === "SELECT") return;
+      var k = (e.key || "").toLowerCase();
+      if ((e.ctrlKey || e.metaKey) && k === "z" && !e.shiftKey) { e.preventDefault(); undoRedo(-1); }
+      else if ((e.ctrlKey || e.metaKey) && (k === "y" || (k === "z" && e.shiftKey))) { e.preventDefault(); undoRedo(1); }
     });
     var q = new URLSearchParams(location.search);
     var p = Promise.resolve();
@@ -134,6 +140,10 @@
         onclick: function () { setTab(t[0]); }
       }));
     });
+    if (state.dia && (hist.undo.length || hist.redo.length)) {
+      tabsEl.appendChild(h("button", { class: "tabbtn undo", type: "button", text: "↶ 元に戻す", title: "Ctrl+Z", disabled: !hist.undo.length, onclick: function () { undoRedo(-1); } }));
+      tabsEl.appendChild(h("button", { class: "tabbtn undo", type: "button", text: "↷ やり直す", title: "Ctrl+Y", disabled: !hist.redo.length, onclick: function () { undoRedo(1); } }));
+    }
     saveBar.className = state.dirty ? "on" : "";
     document.title = (state.dirty ? "● " : "") + "高山鐵道 ダイヤ";
   }
@@ -155,21 +165,46 @@
     }
     f();
   }
-  function markDirty() { state.dirty = true; state.fix = null; renderTabs(); }
+  // ---- 元に戻す / やり直す ----
+  // 変更のたびに、変える前のダイヤを覚えておく (50回分)。保存したら、そこより前には戻らない
+  // (保存でスタフの鍵などが決まるので、保存前の形に戻すと送ったスタフが開けなくなるため)
+  var hist = { undo: [], redo: [], snap: null };
+  function resetHist() { hist.undo = []; hist.redo = []; hist.snap = state.dia ? JSON.stringify(state.dia) : null; }
+  function markDirty() {
+    var cur = state.dia ? JSON.stringify(state.dia) : null;
+    if (hist.snap != null && cur !== hist.snap) {
+      hist.undo.push(hist.snap);
+      if (hist.undo.length > 50) hist.undo.shift();
+      hist.redo = [];
+    }
+    hist.snap = cur;
+    state.dirty = true; state.fix = null; renderTabs();
+  }
+  function undoRedo(dir) {
+    var from = dir < 0 ? hist.undo : hist.redo, to = dir < 0 ? hist.redo : hist.undo;
+    if (!state.dia || !from.length) return;
+    to.push(JSON.stringify(state.dia));
+    var s = from.pop();
+    state.dia = JSON.parse(s); hist.snap = s;
+    state.dirty = true; state.fix = null; state.graph.sel = null;
+    if (state.editId && !trainById(state.editId)) state.editId = null;
+    toast(dir < 0 ? "元に戻しました" : "やり直しました");
+    rerender();
+  }
   function conflictBanner() {
     return h("div", { class: "notice bad" },
       h("div", { text: state.conflictMsg.message }),
       h("button", { type: "button", class: "small", text: "最新を読み込み直す (自分の変更は消えます)", onclick: function () {
         if (!confirm("自分の未保存の変更は消えます。いいですか?")) return;
         state.dia = state.conflictMsg.dia; state.baseUpdatedAt = state.dia.updatedAt;
-        state.dirty = false; state.conflictMsg = null; rerender();
+        state.dirty = false; state.conflictMsg = null; resetHist(); rerender();
       } }));
   }
   function save() {
     if (!state.dia) return Promise.resolve(false);
     return api("dias/" + encodeURIComponent(state.dia.id), { method: "PUT", body: { dia: state.dia, baseUpdatedAt: state.baseUpdatedAt } }).then(function (r) {
       if (r.ok) {
-        state.dia = r.dia; state.baseUpdatedAt = r.dia.updatedAt; state.dirty = false; state.conflictMsg = null;
+        state.dia = r.dia; state.baseUpdatedAt = r.dia.updatedAt; state.dirty = false; state.conflictMsg = null; resetHist();
         toast("保存しました"); loadList().then(function () { if (state.tab === "list") rerender(); });
         rerender(); return true;
       }
@@ -183,6 +218,7 @@
       if (!r.ok) { toast(r.message || "開けませんでした"); return; }
       state.dia = r.dia; state.baseUpdatedAt = r.dia.updatedAt; state.dirty = false;
       state.editId = null; state.conflictMsg = null; state.graph.sel = null; state.sendResults = null; state.fix = null; if (auto) auto.result = null;
+      resetHist(); shiftUi = null;
       setTab(then || "trains");
     });
   }
@@ -212,7 +248,12 @@
         h("td", null, h("div", { class: "row" },
           h("button", { class: "small primary", type: "button", text: "開く", onclick: function () { openDia(d.id); } }),
           h("button", { class: "small", type: "button", text: "今の運行にする", disabled: isActive, onclick: function () {
-            if (!confirm("「" + d.name + "」を今の運行にします。司令画面とゲームがこのダイヤを見ます。")) return;
+            var warnTxt = "";
+            if (state.dia && state.dia.id === d.id) {
+              var issues = diaChecks(state.dia);
+              if (issues.length) warnTxt = "\n\n⚠ 運行前チェックで気になる所があります:\n" + issues.map(function (x) { return "・" + x.text; }).join("\n") + "\n";
+            }
+            if (!confirm("「" + d.name + "」を今の運行にします。司令画面とゲームがこのダイヤを見ます。" + warnTxt)) return;
             api("dias/" + encodeURIComponent(d.id) + "/activate", { method: "POST", body: {} }).then(function (r) {
               if (r.ok) { state.activeId = d.id; toast("今の運行にしました"); rerender(); } else toast(r.message || "できませんでした");
             });
@@ -228,7 +269,7 @@
             if (!confirm("「" + d.name + "」を削除します。元に戻せません。いいですか?")) return;
             api("dias/" + encodeURIComponent(d.id), { method: "DELETE" }).then(function (r) {
               if (!r.ok) { toast(r.message || "削除できませんでした"); return; }
-              if (state.dia && state.dia.id === d.id) { state.dia = null; state.dirty = false; }
+              if (state.dia && state.dia.id === d.id) { state.dia = null; state.dirty = false; resetHist(); }
               loadList().then(rerender);
             });
           } }))));
@@ -267,8 +308,10 @@
       h("div", { class: "row" },
         h("button", { class: "primary", type: "button", text: "列車を追加", onclick: function () { form.open = !(form.open && !form.batch); form.batch = false; rerender(); } }),
         h("button", { type: "button", text: "まとめて追加", onclick: function () { form.open = !(form.open && form.batch); form.batch = true; rerender(); } }),
-        h("button", { type: "button", text: "自動で作る", onclick: function () { if (!auto) auto = newAuto(); auto.open = !auto.open; rerender(); } })),
+        h("button", { type: "button", text: "自動で作る", onclick: function () { if (!auto) auto = newAuto(); auto.open = !auto.open; rerender(); } }),
+        h("button", { type: "button", text: "時刻をまとめてずらす", disabled: !state.dia.trains.length, onclick: function () { shiftUi = shiftUi ? null : { line: "", after: "", min: 5 }; rerender(); } })),
       form.open ? buildForm() : null));
+    if (shiftUi) view.appendChild(shiftPanel());
     if (auto && auto.open) view.appendChild(autoPanel());
     view.appendChild(fixPanel());
     LINES.lines.forEach(function (line) {
@@ -290,6 +333,76 @@
     if (state.editId && trainById(state.editId)) view.appendChild(buildEditor(trainById(state.editId)));
     void box;
   }
+  // ---- 時刻をまとめてずらす (始まりが遅れた・早めたいとき) ----
+  var shiftUi = null;
+  // 対象の列車を選ぶ。直通の相手も一緒に動かさないとつながりが切れるので、入れる
+  function shiftTargets(lineId, afterSec) {
+    var all = state.dia.trains, sel = {};
+    all.forEach(function (t) {
+      if (lineId && t.line !== lineId) return;
+      var dep = C.trainTimes(t).dep;
+      if (afterSec != null && (dep == null || dep < afterSec)) return;
+      sel[t.id] = true;
+    });
+    var more = true;
+    while (more) {
+      more = false;
+      all.forEach(function (t) {
+        if (sel[t.id]) return;
+        if (all.some(function (s) { return sel[s.id] && (isThroughPair(s, t) || isThroughPair(t, s)); })) { sel[t.id] = true; more = true; }
+      });
+    }
+    return all.filter(function (t) { return sel[t.id]; });
+  }
+  function shiftTrains(list, sec) {
+    // まず全部計算して、0時〜23:59:59 からはみ出すなら何もしない
+    var out = [];
+    for (var i = 0; i < list.length; i++) {
+      var ns = [];
+      for (var j = 0; j < list[i].stops.length; j++) {
+        var s = list[i].stops[j].slice();
+        for (var k = 1; k <= 2; k++) {
+          var v = C.parseTime(s[k]);
+          if (v == null) continue;      // 空欄・通過(レ)はそのまま
+          v += sec;
+          if (v < 0 || v > 86399) return { ok: false, train: list[i] };
+          s[k] = C.formatTime(v);
+        }
+        ns.push(s);
+      }
+      out.push(ns);
+    }
+    list.forEach(function (t, i) { t.stops = out[i]; });
+    return { ok: true };
+  }
+  function shiftPanel() {
+    var u = shiftUi;
+    var afterSec = u.after ? C.parseTime(u.after) : null;
+    var targets = shiftTargets(u.line, afterSec);
+    var min = Number(u.min) || 0;
+    var lineSel = h("select", { onchange: function (e) { u.line = e.target.value; rerender(); } },
+      option("", "すべての路線", !u.line), LINES.lines.map(function (l) { return option(l.id, l.name, u.line === l.id); }));
+    var afterIn = h("input", { type: "time", step: 60, value: u.after ? hm(u.after) : "", onchange: function (e) { u.after = e.target.value ? e.target.value + ":00" : ""; rerender(); } });
+    var minIn = h("input", { type: "number", value: String(u.min), step: 1, style: "width:6em", onchange: function (e) { u.min = e.target.value; rerender(); } });
+    var through = targets.filter(function (t) { return u.line && t.line !== u.line; }).length;
+    return h("div", { class: "panel" }, h("h3", { text: "時刻をまとめてずらす" }),
+      h("p", { class: "muted", text: "始まりが遅れたときなどに、列車の時刻を同じだけ後ろ(または前)へ動かします。運用のつながりや交換の関係はそのまま残ります。" }),
+      h("div", { class: "row" },
+        h("label", { class: "f" }, "路線", lineSel),
+        h("label", { class: "f" }, "この時刻より後に出る列車だけ (空なら全部)", h("span", { class: "row", style: "flex-wrap:nowrap" }, afterIn,
+          u.after ? h("button", { class: "small", type: "button", text: "×", title: "時刻の指定を消す", onclick: function (e) { e.preventDefault(); u.after = ""; rerender(); } }) : null)),
+        h("label", { class: "f" }, "何分ずらす (前へは -5 のようにマイナス)", minIn)),
+      h("p", null, targets.length + "本の列車を " + (min > 0 ? min + "分おそく" : min < 0 ? (-min) + "分はやく" : "動かさない") + " します" +
+        (through ? " (直通でつながっている" + through + "本も一緒に動かします)" : "")),
+      h("div", { class: "row" },
+        h("button", { class: "primary", type: "button", text: "ずらす", disabled: !targets.length || !min, onclick: function () {
+          var r = shiftTrains(targets, Math.round(min * 60));
+          if (!r.ok) { toast(r.train.no + "列車が 0時〜23時59分 からはみ出すので、ずらせません"); return; }
+          markDirty(); shiftUi = null; toast(targets.length + "本ずらしました。保存すると確定します"); rerender();
+        } }),
+        h("button", { type: "button", text: "やめる", onclick: function () { shiftUi = null; rerender(); } })));
+  }
+
   function buildForm() {
     var f = form, stops = fixForm(f), line = C.getLine(f.line);
     var preview = h("div");
@@ -792,9 +905,69 @@
         } }),
         h("button", { type: "button", text: "スタフを全部送る", onclick: function () { sendStaff(null); } }))));
     if (state.sendResults) view.appendChild(sendResultsPanel());
+    view.appendChild(checkPanel());
     if (!dia.unyo.length) view.appendChild(h("p", { class: "muted", text: "まだ運用がありません。" }));
     dia.unyo.forEach(function (u) { view.appendChild(unyoCard(u)); });
   }
+  // ---- 運行前チェック ----
+  // 「今の運行にする」前に見落としやすい所を集める。level: bad (直した方がいい) / warn (確かめて)
+  function diaChecks(dia) {
+    var out = [];
+    function names(list, max) { return list.slice(0, max || 6).join("、") + (list.length > (max || 6) ? " ほか" + (list.length - (max || 6)) : ""); }
+    if (!dia.trains.length) { out.push({ level: "bad", text: "列車が1本もありません" }); return out; }
+    if (dia.date && dia.date !== todayJst()) out.push({ level: "warn", text: "日付が今日ではありません (" + dia.date + ")" });
+    var conf = 0; try { conf = C.countConflicts(dia); } catch (e) { conf = 0; }
+    if (conf) out.push({ level: "bad", text: "単線でぶつかる所が " + conf + " か所あります (列車タブの「交換・退避を自動で入れる」で直せます)" });
+    var asg = {}; dia.unyo.forEach(function (u) { u.trainIds.forEach(function (id) { asg[id] = true; }); });
+    var free = dia.trains.filter(function (t) { return !asg[t.id]; }).sort(function (a, b) { return (C.trainTimes(a).dep || 0) - (C.trainTimes(b).dep || 0); });
+    if (free.length) out.push({ level: "warn", text: "運用に入っていない列車が " + free.length + " 本あります (" + names(free.map(function (t) { return t.no; })) + ")" });
+    var broken = dia.unyo.filter(function (u) { return u.trainIds.length && !C.checkUnyo(u, dia.trains).every(function (c) { return c.ok; }); });
+    if (broken.length) out.push({ level: "bad", text: "つながらない所がある運用: " + names(broken.map(function (u) { return u.name; })) });
+    var empty = dia.unyo.filter(function (u) { return !u.trainIds.length; });
+    if (empty.length) out.push({ level: "warn", text: "列車が入っていない運用: " + names(empty.map(function (u) { return u.name; })) });
+    var noCrew = dia.unyo.filter(function (u) { return u.trainIds.length && !u.crew.length; });
+    if (noCrew.length) out.push({ level: "warn", text: "担当者がいない運用: " + names(noCrew.map(function (u) { return u.name; })) });
+    // 同じ人が、時間の重なる2つの運用に入っていないか
+    var span = {};
+    dia.unyo.forEach(function (u) {
+      var a = null, b = null;
+      u.trainIds.forEach(function (id) {
+        var t = dia.trains.filter(function (x) { return x.id === id; })[0]; if (!t) return;
+        var tt = C.trainTimes(t);
+        if (tt.dep != null && (a == null || tt.dep < a)) a = tt.dep;
+        if (tt.arr != null && (b == null || tt.arr > b)) b = tt.arr;
+      });
+      span[u.id] = a != null && b != null ? [a, b] : null;
+    });
+    var seen = {};
+    dia.unyo.forEach(function (u, i) {
+      dia.unyo.slice(i + 1).forEach(function (v) {
+        var p = span[u.id], q = span[v.id]; if (!p || !q || p[0] >= q[1] || q[0] >= p[1]) return;
+        u.crew.forEach(function (m) {
+          if (!v.crew.some(function (c) { return c.userId === m.userId; })) return;
+          var key = m.userId + u.id + v.id; if (seen[key]) return; seen[key] = true;
+          out.push({ level: "bad", text: m.name + " さんが " + u.name + " と " + v.name + " に入っていて、時間が重なっています" });
+        });
+      });
+    });
+    // 同じ路線で同じ列車番号
+    var nos = {}, dup = [];
+    dia.trains.forEach(function (t) { var k = t.line + "/" + t.no; if (nos[k]) { if (dup.indexOf(t.no) < 0) dup.push(t.no); } nos[k] = true; });
+    if (dup.length) out.push({ level: "warn", text: "同じ路線に同じ列車番号があります: " + names(dup) });
+    return out;
+  }
+  function checkPanel() {
+    var list = diaChecks(state.dia);
+    var bad = list.filter(function (x) { return x.level === "bad"; }).length;
+    var box = h("div", { class: "panel check " + (list.length ? (bad ? "has-bad" : "has-warn") : "all-ok") },
+      h("h3", { text: "運行前チェック" + (list.length ? " — 気になる所 " + list.length + " 件" : "") }));
+    if (!list.length) { box.appendChild(h("p", { class: "ok", text: "✓ 見落としはありません。このまま運行できます。" })); return box; }
+    box.appendChild(h("ul", { class: "checks" }, list.map(function (x) {
+      return h("li", { class: x.level }, h("span", { class: "ck-ic", text: x.level === "bad" ? "✕" : "!" }), x.text);
+    })));
+    return box;
+  }
+
   function assignedIds() {
     var s = {}; state.dia.unyo.forEach(function (u) { u.trainIds.forEach(function (id) { s[id] = u.name; }); }); return s;
   }
@@ -952,7 +1125,7 @@
   }
   function syncEditor(nd) {
     if (state.dia && state.dia.id === nd.id && !state.dirty) {
-      state.dia = JSON.parse(JSON.stringify(nd)); state.baseUpdatedAt = nd.updatedAt;
+      state.dia = JSON.parse(JSON.stringify(nd)); state.baseUpdatedAt = nd.updatedAt; resetHist();
     }
   }
   function resendStaff(ids, done) {

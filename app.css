@@ -309,3 +309,16 @@ button.big { font-size: 1.05rem; padding: 10px 26px; border-radius: 10px; }
 .seg button { border: 0; border-radius: 0; padding: 8px 14px; }
 .seg button.on { background: var(--accent); color: var(--accent-text); }
 @media (max-width: 600px) { .ag-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); } .ag-arrow { display: none; } }
+/* ---- 元に戻す・運行前チェック (12/14) ---- */
+.tabbtn.undo { padding: 7px 12px; font-weight: 600; border-style: dashed; }
+.tabbtn.undo:disabled { opacity: .45; cursor: default; }
+.panel.check { border-left: 6px solid var(--ok); }
+.panel.check.has-warn { border-left-color: var(--warn); }
+.panel.check.has-bad { border-left-color: var(--bad); }
+.panel.check h3 { margin-top: 0; }
+ul.checks { list-style: none; padding: 0; margin: 0; display: grid; gap: 6px; }
+ul.checks li { display: flex; gap: 8px; align-items: flex-start; padding: 6px 10px; border-radius: 8px; background: var(--chip); }
+ul.checks li.bad { background: rgba(198, 40, 40, .08); }
+ul.checks li.warn { background: rgba(230, 180, 0, .12); }
+.ck-ic { flex: 0 0 1.4em; height: 1.4em; border-radius: 50%; display: inline-grid; place-items: center; font-weight: 800; font-size: .85em; color: #fff; background: var(--warn); }
+li.bad .ck-ic { background: var(--bad); }
