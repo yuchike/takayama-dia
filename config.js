@@ -2,4 +2,4 @@
 // botのサーバーや手元の確認用サーバーから開いたときは同じ場所へ。
 window.DIA_API = (location.hostname === "localhost" || location.hostname === "127.0.0.1" || /\.onrender\.com$/.test(location.hostname))
   ? ""
-  : "https://bot-8w9w.onrender.com";
+  : "https://takayama-bot.onrender.com";
